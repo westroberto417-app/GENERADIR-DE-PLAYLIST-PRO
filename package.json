@@ -1,14 +1,48 @@
 {
-  "name": "react-example",
+  "name": "smart-playlist-ai-studio",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.1.0",
+  "description": "PWA profesional de análisis DSP de audio, generación inteligente de playlists y exportación compatible con RadioBOSS.",
+  "author": "SMART PLAYLIST AI STUDIO",
+  "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
+    "dist:exe": "npm run build && electron-builder --win nsis",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist dist-electron server.js",
     "lint": "tsc --noEmit"
+  },
+  "build": {
+    "appId": "com.smartplaylist.aistudio",
+    "productName": "SMART PLAYLIST AI STUDIO",
+    "directories": {
+      "output": "dist-electron"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "public/pwa-512x512.png",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "SMART PLAYLIST AI STUDIO"
+    }
   },
   "dependencies": {
     "@fontsource/jetbrains-mono": "^5.3.0",

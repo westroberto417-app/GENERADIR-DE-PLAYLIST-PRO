@@ -128,10 +128,10 @@ export async function warmOfflineCache(): Promise<OfflineReadinessState> {
     await withTimeout(navigator.serviceWorker.ready.then(() => true).catch(() => false), 2500, false);
   }
 
-  if (typeof window !== 'undefined' && navigator.onLine) {
+  if (typeof window !== 'undefined' && navigator.onLine && import.meta.env.PROD) {
     const urlsToWarm = new Set<string>(CORE_OFFLINE_URLS);
 
-    // Collect currently loaded same-origin module/style/asset URLs (critical in Vite dev/preview)
+    // Collect currently loaded same-origin built module/style/asset URLs
     document
       .querySelectorAll<HTMLScriptElement | HTMLLinkElement>('script[src], link[href]')
       .forEach((el) => {
@@ -143,6 +143,9 @@ export async function warmOfflineCache(): Promise<OfflineReadinessState> {
             parsed.origin === window.location.origin &&
             !parsed.pathname.startsWith('/__') &&
             !parsed.pathname.startsWith('/_') &&
+            !parsed.pathname.startsWith('/@') &&
+            !parsed.pathname.startsWith('/src/') &&
+            !parsed.pathname.startsWith('/node_modules/') &&
             !parsed.pathname.endsWith('/sw.js') &&
             !parsed.pathname.endsWith('/dev-sw.js')
           ) {
@@ -164,7 +167,7 @@ export async function warmOfflineCache(): Promise<OfflineReadinessState> {
           try {
             const res = await fetch(url, { credentials: 'same-origin' });
             if (res.ok && 'caches' in window) {
-              const runtimeCache = await window.caches.open('smartplay-app-runtime');
+              const runtimeCache = await window.caches.open('smartplay-app-runtime-v2');
               const existing = await runtimeCache.match(url);
               if (!existing) {
                 await runtimeCache.put(url, res.clone());

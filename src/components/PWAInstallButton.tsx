@@ -7,8 +7,10 @@ export const PWAInstallButton: React.FC = () => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [showDesktopGuide, setShowDesktopGuide] = useState(false);
+  const isElectron =
+    typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent);
 
-  if (isInstalled) {
+  if (isInstalled || isElectron) {
     return null;
   }
 

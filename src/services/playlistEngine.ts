@@ -1,11 +1,19 @@
-import { db } from '../db/database';
-import type {
-  IntensityLevel,
-  PlaylistGeneratorConfig,
-  PlaylistItem,
-  TrackRecord,
+import { db, getSettings } from '../db/database';
+import {
+  DEFAULT_INTELLIGENCE_CONFIG,
+  DEFAULT_VOICE_WEIGHTS,
+  type IntensityLevel,
+  type PlaylistGeneratorConfig,
+  type PlaylistItem,
+  type TrackRecord,
+  type VoiceType,
 } from '../types/studio';
 import { normalizeText } from './metadataParser';
+import {
+  estimateArtistVoice,
+  getTrackBrightness,
+  resolveEffectiveCurve,
+} from './voiceAndGenreInference';
 
 export interface GenerationResult {
   items: PlaylistItem[];
@@ -47,6 +55,29 @@ function shuffleArray<T>(arr: T[]): T[] {
   return copy;
 }
 
+function resolveGenreWeight(
+  genre: string,
+  weightsMap?: Record<string, number>
+): number {
+  if (!weightsMap) return 3;
+  if (typeof weightsMap[genre] === 'number') return weightsMap[genre];
+  const norm = normalizeText(genre);
+  for (const [k, v] of Object.entries(weightsMap)) {
+    if (normalizeText(k) === norm && typeof v === 'number') {
+      return v;
+    }
+  }
+  return 3;
+}
+
+function resolveTrackVoice(
+  track: Pick<TrackRecord, 'artist' | 'voiceType'>,
+  artistVoices?: Record<string, VoiceType | null>
+): VoiceType | null {
+  if (track.voiceType) return track.voiceType;
+  return estimateArtistVoice(track.artist, artistVoices).voiceType;
+}
+
 function trackToItem(track: TrackRecord, isSpot: boolean): PlaylistItem {
   return {
     uid: `${track.id}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -57,6 +88,10 @@ function trackToItem(track: TrackRecord, isSpot: boolean): PlaylistItem {
     duration: track.duration > 0 ? track.duration : 180,
     bpm: track.bpm,
     intensity: track.intensity,
+    energyScore: track.energyScore ?? getTrackEnergyMetric(track),
+    brightness: track.brightness ?? null,
+    voiceType: track.voiceType ?? null,
+    size: track.size,
     genre: track.genre,
     folderId: track.folderId,
     relativePath: track.relativePath,
@@ -65,12 +100,29 @@ function trackToItem(track: TrackRecord, isSpot: boolean): PlaylistItem {
   };
 }
 
-export function matchesTrackFilters(track: TrackRecord, cfg: PlaylistGeneratorConfig): boolean {
+export function matchesTrackFilters(
+  track: TrackRecord,
+  cfg: PlaylistGeneratorConfig,
+  effectiveGenreWeights?: Record<string, number>,
+  artistVoices?: Record<string, VoiceType | null>
+): boolean {
   // Never allow spot folder tracks inside the normal music pool
   if (track.isSpotFolder) return false;
 
+  // Never allow tracks explicitly marked as "🚫 Nunca"
+  if (track.preference === 'never') return false;
+
   if (cfg.sourceScope === 'folder' && cfg.sourceFolderId) {
     if (track.folderId !== cfg.sourceFolderId) return false;
+  }
+
+  if (
+    cfg.maxTrackDurationSec !== null &&
+    cfg.maxTrackDurationSec !== undefined &&
+    cfg.maxTrackDurationSec > 0 &&
+    track.duration > cfg.maxTrackDurationSec
+  ) {
+    return false;
   }
 
   const genreNorm = normalizeText(track.genre);
@@ -81,6 +133,20 @@ export function matchesTrackFilters(track: TrackRecord, cfg: PlaylistGeneratorCo
   if (cfg.excludedGenres.length > 0) {
     const bad = cfg.excludedGenres.some((g) => genreNorm.includes(normalizeText(g)));
     if (bad) return false;
+  }
+
+  // Genre weight === 0 excludes that genre
+  const gWeights = effectiveGenreWeights ?? cfg.genreWeights;
+  if (gWeights && resolveGenreWeight(track.genre, gWeights) === 0) {
+    return false;
+  }
+
+  // Voice weight === 0 excludes that interpreter type
+  if (cfg.voiceWeights) {
+    const voice = resolveTrackVoice(track, artistVoices);
+    if (voice === 'female' && cfg.voiceWeights.female === 0) return false;
+    if (voice === 'male' && cfg.voiceWeights.male === 0) return false;
+    if (voice === 'group' && cfg.voiceWeights.group === 0) return false;
   }
 
   if (cfg.decades.length > 0 && !cfg.decades.includes(track.decade)) {
@@ -140,12 +206,159 @@ function getSegmentTargetEnergy(progress: number, segments: [number, number, num
   return segments[3];
 }
 
+interface ScoringContext {
+  cfg: PlaylistGeneratorConfig;
+  targetEnergy: number;
+  prevTrack: TrackRecord | null;
+  nextTrack: TrackRecord | null;
+  genreCounts: Map<string, number>;
+  selectedCount: number;
+  effectiveGenreWeights: Record<string, number>;
+  artistVoices?: Record<string, VoiceType | null>;
+}
+
+function scoreCandidateTrack(cand: TrackRecord, ctx: ScoringContext): number {
+  const { cfg, targetEnergy, prevTrack, nextTrack, genreCounts, selectedCount } = ctx;
+  const voiceCfg = { ...DEFAULT_VOICE_WEIGHTS, ...(cfg.voiceWeights || {}) };
+  const intel = { ...DEFAULT_INTELLIGENCE_CONFIG, ...(cfg.intelligence || {}) };
+
+  let score = 0;
+
+  // 1. Track Preference (★ Favoritos salen más)
+  if (cand.preference === 'favorite') {
+    score += 34;
+  }
+
+  // 2. Genre Weight (0..5, default 3)
+  const gw = resolveGenreWeight(cand.genre, ctx.effectiveGenreWeights);
+  score += (gw - 3) * 10;
+
+  // 3. Voice Weight & Alternation (♀ / ♂ / 👥)
+  const candVoice = resolveTrackVoice(cand, ctx.artistVoices);
+  if (candVoice === 'female') score += (voiceCfg.female - 3) * 8;
+  else if (candVoice === 'male') score += (voiceCfg.male - 3) * 8;
+  else if (candVoice === 'group') score += (voiceCfg.group - 3) * 8;
+
+  if (voiceCfg.alternateVoices && prevTrack && candVoice) {
+    const prevVoice = resolveTrackVoice(prevTrack, ctx.artistVoices);
+    if (prevVoice) {
+      score += candVoice !== prevVoice ? 22 : -20;
+    }
+  }
+  if (voiceCfg.alternateVoices && nextTrack && candVoice) {
+    const nextVoice = resolveTrackVoice(nextTrack, ctx.artistVoices);
+    if (nextVoice) {
+      score += candVoice !== nextVoice ? 12 : -10;
+    }
+  }
+
+  // 4. Genre Variety (0..100)
+  if (cfg.mode !== 'Por género' && intel.genreVariety > 0 && selectedCount > 0) {
+    const candGenreNorm = normalizeText(cand.genre);
+    if (prevTrack && normalizeText(prevTrack.genre) === candGenreNorm) {
+      score -= 0.32 * intel.genreVariety;
+    }
+    const priorUses = genreCounts.get(candGenreNorm) || 0;
+    const share = priorUses / Math.max(1, selectedCount);
+    score -= share * intel.genreVariety * 0.55;
+  }
+
+  // 5. Smooth Transitions (0..100): BPM + Energy + Spectral Brightness
+  const candEnergy = getTrackEnergyMetric(cand);
+  const candBrightness = getTrackBrightness(cand);
+  if (prevTrack && intel.smoothTransitions > 0) {
+    const factor = intel.smoothTransitions / 100;
+    if (prevTrack.bpm !== null && cand.bpm !== null) {
+      const bpmDiff = Math.abs(cand.bpm - prevTrack.bpm);
+      score += (1 - Math.min(1, bpmDiff / 40)) * 28 * factor;
+    }
+    const eDiff = Math.abs(candEnergy - getTrackEnergyMetric(prevTrack));
+    score += (1 - Math.min(1, eDiff / 55)) * 24 * factor;
+
+    const bDiff = Math.abs(candBrightness - getTrackBrightness(prevTrack));
+    score += (1 - Math.min(1, bDiff / 60)) * 14 * factor;
+  }
+  if (nextTrack && intel.smoothTransitions > 0) {
+    const factor = (intel.smoothTransitions / 100) * 0.65;
+    if (nextTrack.bpm !== null && cand.bpm !== null) {
+      const bpmDiff = Math.abs(cand.bpm - nextTrack.bpm);
+      score += (1 - Math.min(1, bpmDiff / 40)) * 24 * factor;
+    }
+    const eDiff = Math.abs(candEnergy - getTrackEnergyMetric(nextTrack));
+    score += (1 - Math.min(1, eDiff / 55)) * 20 * factor;
+  }
+
+  // 6. Style Contrast (0..100)
+  if (prevTrack && intel.styleContrast > 0) {
+    const cFactor = intel.styleContrast / 100;
+    const diffMood = normalizeText(cand.mood) !== normalizeText(prevTrack.mood);
+    const diffGenre = normalizeText(cand.genre) !== normalizeText(prevTrack.genre);
+    if (diffMood) score += 14 * cFactor;
+    if (diffGenre) score += 8 * cFactor;
+  }
+
+  // 7. Energy Curve Alignment
+  const curveDiff = Math.abs(candEnergy - targetEnergy);
+  if (cfg.mode === 'Progresivo') {
+    score -= curveDiff * 0.95;
+  } else if (cfg.mode === 'Combinado') {
+    score -= curveDiff * 0.45;
+  } else {
+    // Even outside 'Progresivo', gently follow the radio's time-of-day energy curve
+    score -= curveDiff * 0.22;
+  }
+
+  // 8. Mode-Specific Nuances
+  if (cfg.mode === 'Por BPM') {
+    if (prevTrack?.bpm && cand.bpm) {
+      score -= Math.abs(cand.bpm - prevTrack.bpm) * 1.1;
+    } else if (cand.bpm !== null) {
+      score += (140 - Math.min(140, cand.bpm)) * 0.15;
+    }
+  } else if (cfg.mode === 'Por intensidad') {
+    score -= candEnergy * 0.35;
+  } else if (cfg.mode === 'Por género') {
+    if (prevTrack && normalizeText(prevTrack.genre) === normalizeText(cand.genre)) {
+      score += 38;
+    }
+  } else if (cfg.mode === 'Por década') {
+    if (prevTrack?.decade && cand.decade === prevTrack.decade) {
+      score += 24;
+    } else if (cand.year !== null) {
+      score += (2030 - cand.year) * 0.12;
+    }
+  } else if (cfg.mode === 'Por ambiente' || cfg.mode === 'Combinado') {
+    if (prevTrack?.mood && cand.mood === prevTrack.mood) {
+      score += 20;
+    }
+  }
+
+  // 9. Surprise / Randomness (0..100)
+  if (intel.surpriseFactor > 0) {
+    score += (Math.random() - 0.5) * (intel.surpriseFactor * 0.48);
+  }
+
+  return score;
+}
+
 export async function generateSmartPlaylist(
   cfg: PlaylistGeneratorConfig
 ): Promise<GenerationResult> {
   const warnings: string[] = [];
-  const allTracks = await db.tracks.toArray();
+  const [allTracks, settings] = await Promise.all([
+    db.tracks.toArray(),
+    getSettings(),
+  ]);
   const musicOnly = allTracks.filter((t) => !t.isSpotFolder);
+  const effectiveGenreWeights: Record<string, number> = {
+    ...(settings.genreWeights || {}),
+    ...(cfg.genreWeights || {}),
+  };
+  const artistVoices = settings.artistVoices || {};
+  const effectiveCurve = resolveEffectiveCurve(
+    cfg.progressiveCurve,
+    settings.autoCurveSchedule
+  );
 
   const scopedMusic =
     cfg.sourceScope === 'folder' && cfg.sourceFolderId
@@ -178,8 +391,10 @@ export async function generateSmartPlaylist(
     };
   }
 
-  // Filter by metadata/DSP criteria
-  let candidates = scopedMusic.filter((t) => matchesTrackFilters(t, cfg));
+  // Filter by metadata/DSP/weight/preference criteria
+  let candidates = scopedMusic.filter((t) =>
+    matchesTrackFilters(t, cfg, effectiveGenreWeights, artistVoices)
+  );
 
   if (candidates.length === 0) {
     const accessibleCount = scopedMusic.filter((t) => t.accessible).length;
@@ -196,10 +411,10 @@ export async function generateSmartPlaylist(
           'Los filtros de Intensidad/Ambiente/Energía requieren análisis "DSP Completo". Limpia esos filtros o ejecuta "DSP Completo" en el Analizador.'
         );
       } else {
-        warnings.push('Ninguna canción coincide con los filtros de género, BPM, década, intensidad o ambiente.');
+        warnings.push('Ninguna canción coincide con los filtros de género, pesos, voces, BPM, década o ambiente.');
       }
     } else {
-      warnings.push('Ninguna canción real de tu biblioteca cumple todos los filtros seleccionados.');
+      warnings.push('Ninguna canción real de tu biblioteca cumple todos los filtros, pesos y exclusiones seleccionados.');
     }
   }
 
@@ -225,9 +440,26 @@ export async function generateSmartPlaylist(
     const recentTrackIds = new Set(recentUsage.map((u) => u.trackId));
     const filteredByHistory = candidates.filter((t) => !recentTrackIds.has(t.id));
     if (cfg.fallbackToOldestOnExhaust) {
+      const bucketMs = 30 * 60 * 1000;
+      const jitterMap = new Map<string, number>();
       cooldownFallbackCandidates = candidates
         .filter((t) => recentTrackIds.has(t.id))
-        .sort((a, b) => (lastUsedAtMap.get(a.id) ?? 0) - (lastUsedAtMap.get(b.id) ?? 0));
+        .sort((a, b) => {
+          const bucketA = Math.floor((lastUsedAtMap.get(a.id) ?? 0) / bucketMs);
+          const bucketB = Math.floor((lastUsedAtMap.get(b.id) ?? 0) / bucketMs);
+          if (bucketA !== bucketB) return bucketA - bucketB;
+          let ja = jitterMap.get(a.id);
+          if (ja === undefined) {
+            ja = Math.random();
+            jitterMap.set(a.id, ja);
+          }
+          let jb = jitterMap.get(b.id);
+          if (jb === undefined) {
+            jb = Math.random();
+            jitterMap.set(b.id, jb);
+          }
+          return ja - jb;
+        });
     }
     if (filteredByHistory.length === 0 && candidates.length > 0 && !cfg.fallbackToOldestOnExhaust) {
       warnings.push(
@@ -267,18 +499,22 @@ export async function generateSmartPlaylist(
     }
   }
 
-  // Sort or prepare candidate ordering according to generation mode
   const freshShuffled = shuffleArray(candidates);
   const combinedPool = [...freshShuffled, ...cooldownFallbackCandidates];
   const selectedMusic: TrackRecord[] = [];
   const usedIds = new Set<string>();
   const usedSongSignatures = new Set<string>();
   const usedArtists = new Set<string>();
+  const genreCounts = new Map<string, number>();
+
   const targetSec = cfg.targetDurationMin * 60;
+  const targetBytes = Math.max(10, cfg.targetSizeMb || 250) * 1024 * 1024;
   const enforceNoRepeatTracks = cfg.noRepeatTracks !== false;
   const enforceNoRepeatArtists = Boolean(cfg.noRepeatArtists);
+  const albumSeparation = Math.max(0, cfg.albumSeparation ?? 1);
 
   let currentMusicSec = 0;
+  let currentMusicBytes = 0;
   let relaxedSeparationWarned = false;
   let usedCooldownPool = false;
   let cooldownUsedCount = 0;
@@ -286,6 +522,7 @@ export async function generateSmartPlaylist(
   const isTargetReached = () => {
     if (cfg.targetType === 'count') return selectedMusic.length >= cfg.targetCount;
     if (cfg.targetType === 'duration') return currentMusicSec >= targetSec;
+    if (cfg.targetType === 'sizeMb') return currentMusicBytes >= targetBytes;
     return selectedMusic.length >= cfg.targetCount && currentMusicSec >= targetSec;
   };
 
@@ -324,34 +561,58 @@ export async function generateSmartPlaylist(
     return !recentSlice.some((prev) => normalizeText(prev.artist) === norm);
   };
 
+  const canUseAlbum = (album: string): boolean => {
+    if (albumSeparation <= 0) return true;
+    const norm = normalizeText(album);
+    if (!norm || norm === 'sin album' || norm === 'desconocido') return true;
+    const recentSlice = selectedMusic.slice(-albumSeparation);
+    return !recentSlice.some((prev) => normalizeText(prev.album) === norm);
+  };
+
   let reusedPoolWarned = false;
   const maxIterations = Math.max(combinedPool.length * 4, cfg.targetCount + 50, 200);
   let iterations = 0;
 
-  // Mode-based selection loop: prefer fresh tracks first, only touch cooldownFallbackCandidates once fresh tracks are exhausted
   while (!isTargetReached() && iterations < maxIterations) {
     iterations++;
     if (enforceNoRepeatTracks && usedIds.size >= combinedPool.length) {
       break;
     }
 
-    const progress =
-      cfg.targetType === 'count'
-        ? selectedMusic.length / Math.max(1, cfg.targetCount)
-        : Math.min(0.99, currentMusicSec / Math.max(1, targetSec));
+    let progress = 0;
+    if (cfg.targetType === 'count') {
+      progress = selectedMusic.length / Math.max(1, cfg.targetCount);
+    } else if (cfg.targetType === 'sizeMb') {
+      progress = Math.min(0.99, currentMusicBytes / Math.max(1, targetBytes));
+    } else {
+      progress = Math.min(0.99, currentMusicSec / Math.max(1, targetSec));
+    }
 
     let activePool = usedCooldownPool ? combinedPool : freshShuffled;
-    let available = activePool.filter((t) => canUseTrack(t, false) && canUseArtist(t.artist));
+    let available = activePool.filter(
+      (t) => canUseTrack(t, false) && canUseArtist(t.artist) && canUseAlbum(t.album)
+    );
+
+    // If strict album separation left nothing in active pool, try relaxing album separation first
+    if (available.length === 0 && albumSeparation > 0) {
+      available = activePool.filter((t) => canUseTrack(t, false) && canUseArtist(t.artist));
+    }
 
     if (available.length === 0 && !usedCooldownPool && cooldownFallbackCandidates.length > 0) {
       usedCooldownPool = true;
       activePool = cooldownFallbackCandidates;
-      available = activePool.filter((t) => canUseTrack(t, false) && canUseArtist(t.artist));
+      available = activePool.filter(
+        (t) => canUseTrack(t, false) && canUseArtist(t.artist) && canUseAlbum(t.album)
+      );
+      if (available.length === 0 && albumSeparation > 0) {
+        available = activePool.filter((t) => canUseTrack(t, false) && canUseArtist(t.artist));
+      }
     }
 
     if (available.length === 0 && !enforceNoRepeatTracks) {
-      // User explicitly allowed repeating tracks: allow reuse of pool
-      available = shuffleArray(combinedPool).filter((t) => canUseTrack(t, true) && canUseArtist(t.artist));
+      available = shuffleArray(combinedPool).filter(
+        (t) => canUseTrack(t, true) && canUseArtist(t.artist)
+      );
       if (available.length > 0 && !reusedPoolWarned) {
         warnings.push(
           'Se reutilizaron temas del pool disponible para completar la meta (opción "No repetir temas" desactivada).'
@@ -361,7 +622,6 @@ export async function generateSmartPlaylist(
     }
 
     if (available.length === 0) {
-      // Never relax strict "noRepeatArtists" rule; only relax soft artistSeparation if needed
       if (!enforceNoRepeatArtists) {
         const remainingUnused = combinedPool.filter((t) => canUseTrack(t, false));
         const remainingReusable =
@@ -389,45 +649,28 @@ export async function generateSmartPlaylist(
       }
     }
 
-    let chosen: TrackRecord = available[0];
+    const prevTrack = selectedMusic.length > 0 ? selectedMusic[selectedMusic.length - 1] : null;
+    const targetEnergy = getSegmentTargetEnergy(progress, effectiveCurve.segments);
 
-    if (cfg.mode === 'Progresivo') {
-      const targetEnergy = getSegmentTargetEnergy(progress, cfg.progressiveCurve.segments);
-      chosen = available.reduce((best, curr) => {
-        const bestDiff = Math.abs(getTrackEnergyMetric(best) - targetEnergy);
-        const currDiff = Math.abs(getTrackEnergyMetric(curr) - targetEnergy);
-        return currDiff < bestDiff ? curr : best;
-      }, available[0]);
-    } else if (cfg.mode === 'Por BPM') {
-      const prevBpm = selectedMusic.length > 0 ? selectedMusic[selectedMusic.length - 1].bpm : null;
-      if (prevBpm) {
-        chosen = available.reduce((best, curr) => {
-          const bestDiff = best.bpm ? Math.abs(best.bpm - prevBpm) : 999;
-          const currDiff = curr.bpm ? Math.abs(curr.bpm - prevBpm) : 999;
-          return currDiff < bestDiff ? curr : best;
-        }, available[0]);
-      } else {
-        chosen = [...available].sort((a, b) => (a.bpm ?? 999) - (b.bpm ?? 999))[0];
+    const scoringCtx: ScoringContext = {
+      cfg,
+      targetEnergy,
+      prevTrack,
+      nextTrack: null,
+      genreCounts,
+      selectedCount: selectedMusic.length,
+      effectiveGenreWeights,
+      artistVoices,
+    };
+
+    let chosen = available[0];
+    let bestScore = -Infinity;
+    for (const cand of available) {
+      const s = scoreCandidateTrack(cand, scoringCtx);
+      if (s > bestScore) {
+        bestScore = s;
+        chosen = cand;
       }
-    } else if (cfg.mode === 'Por intensidad') {
-      chosen = [...available].sort(
-        (a, b) => getTrackEnergyMetric(a) - getTrackEnergyMetric(b)
-      )[0];
-    } else if (cfg.mode === 'Por género') {
-      const lastGenre = selectedMusic.length > 0 ? selectedMusic[selectedMusic.length - 1].genre : null;
-      const sameGenre = lastGenre ? available.find((t) => t.genre === lastGenre) : undefined;
-      chosen = sameGenre || available[0];
-    } else if (cfg.mode === 'Por década') {
-      chosen = [...available].sort((a, b) => (a.year ?? 9999) - (b.year ?? 9999))[0];
-    } else if (cfg.mode === 'Por ambiente' || cfg.mode === 'Combinado') {
-      const lastMood = selectedMusic.length > 0 ? selectedMusic[selectedMusic.length - 1].mood : null;
-      const smooth = lastMood
-        ? available.find((t) => t.mood === lastMood)
-        : undefined;
-      chosen = smooth || available[0];
-    } else {
-      // Aleatorio
-      chosen = available[0];
     }
 
     if (lastUsedAtMap.has(chosen.id)) {
@@ -444,8 +687,12 @@ export async function generateSmartPlaylist(
     if (chosenArtistNorm && chosenArtistNorm !== 'desconocido') {
       usedArtists.add(chosenArtistNorm);
     }
+    const gNorm = normalizeText(chosen.genre);
+    genreCounts.set(gNorm, (genreCounts.get(gNorm) || 0) + 1);
+
     selectedMusic.push(chosen);
     currentMusicSec += chosen.duration > 0 ? chosen.duration : 180;
+    currentMusicBytes += Math.max(0, chosen.size || 4 * 1024 * 1024);
   }
 
   if (cooldownUsedCount > 0) {
@@ -458,6 +705,11 @@ export async function generateSmartPlaylist(
     if (cfg.targetType === 'count') {
       warnings.push(
         `Solo se pudieron seleccionar ${selectedMusic.length} de ${cfg.targetCount} canciones solicitadas con los filtros actuales.`
+      );
+    } else if (cfg.targetType === 'sizeMb') {
+      const actualMb = Math.round(currentMusicBytes / (1024 * 1024));
+      warnings.push(
+        `Tamaño alcanzado: ${actualMb} MB de ${cfg.targetSizeMb || 250} MB solicitados (sin canciones adicionales elegibles).`
       );
     } else {
       warnings.push(
@@ -478,7 +730,6 @@ export async function generateSmartPlaylist(
       spotSeqIdx++;
       return spot;
     }
-    // random-no-repeat
     if (spotPool.length === 1) return spotPool[0];
     const poolWithoutLast = spotPool.filter((s) => s.id !== lastSpotId);
     const picked = poolWithoutLast[Math.floor(Math.random() * poolWithoutLast.length)];
@@ -518,3 +769,121 @@ export async function generateSmartPlaylist(
     eligiblePoolCount,
   };
 }
+
+/**
+ * Finds the highest-scoring accessible replacement track for a specific item
+ * already placed in the preview playlist ("🔄 Cambiar tema por la mejor alternativa").
+ */
+export async function findBestAlternativeTrack(
+  targetUid: string,
+  currentItems: PlaylistItem[],
+  cfg: PlaylistGeneratorConfig
+): Promise<PlaylistItem | null> {
+  const targetIdx = currentItems.findIndex((it) => it.uid === targetUid);
+  if (targetIdx === -1) return null;
+  const targetItem = currentItems[targetIdx];
+
+  const [allTracks, settings] = await Promise.all([
+    db.tracks.toArray(),
+    getSettings(),
+  ]);
+
+  // If it's a spot, swap cleanly with another accessible spot from the same spot folder
+  if (targetItem.isSpot) {
+    const spots = allTracks.filter(
+      (t) =>
+        t.isSpotFolder &&
+        t.accessible &&
+        t.id !== targetItem.trackId &&
+        (!cfg.spots.spotFolderId || t.folderId === cfg.spots.spotFolderId)
+    );
+    if (spots.length === 0) return null;
+    const chosenSpot = spots[Math.floor(Math.random() * spots.length)];
+    return trackToItem(chosenSpot, true);
+  }
+
+  const effectiveGenreWeights: Record<string, number> = {
+    ...(settings.genreWeights || {}),
+    ...(cfg.genreWeights || {}),
+  };
+  const artistVoices = settings.artistVoices || {};
+  const effectiveCurve = resolveEffectiveCurve(
+    cfg.progressiveCurve,
+    settings.autoCurveSchedule
+  );
+
+  const usedIds = new Set(currentItems.map((it) => it.trackId));
+  const trackMap = new Map(allTracks.map((t) => [t.id, t]));
+
+  let prevTrack: TrackRecord | null = null;
+  for (let i = targetIdx - 1; i >= 0; i--) {
+    if (!currentItems[i].isSpot) {
+      prevTrack = trackMap.get(currentItems[i].trackId) || null;
+      break;
+    }
+  }
+  let nextTrack: TrackRecord | null = null;
+  for (let i = targetIdx + 1; i < currentItems.length; i++) {
+    if (!currentItems[i].isSpot) {
+      nextTrack = trackMap.get(currentItems[i].trackId) || null;
+      break;
+    }
+  }
+
+  const genreCounts = new Map<string, number>();
+  for (const it of currentItems) {
+    if (!it.isSpot && it.uid !== targetUid) {
+      const gn = normalizeText(it.genre);
+      genreCounts.set(gn, (genreCounts.get(gn) || 0) + 1);
+    }
+  }
+
+  const pool = allTracks.filter(
+    (t) =>
+      !t.isSpotFolder &&
+      t.accessible &&
+      !usedIds.has(t.id) &&
+      matchesTrackFilters(t, cfg, effectiveGenreWeights, artistVoices)
+  );
+
+  if (pool.length === 0) return null;
+
+  // Prefer respecting neighbor artists when possible
+  const prevArtist = prevTrack ? normalizeText(prevTrack.artist) : '';
+  const nextArtist = nextTrack ? normalizeText(nextTrack.artist) : '';
+  const withoutNeighborArtist = pool.filter((t) => {
+    const a = normalizeText(t.artist);
+    if (!a || a === 'desconocido') return true;
+    return a !== prevArtist && a !== nextArtist;
+  });
+  const finalPool = withoutNeighborArtist.length > 0 ? withoutNeighborArtist : pool;
+
+  const musicItems = currentItems.filter((it) => !it.isSpot);
+  const musicIndex = Math.max(0, musicItems.findIndex((it) => it.uid === targetUid));
+  const progress = musicItems.length > 1 ? musicIndex / (musicItems.length - 1) : 0.5;
+  const targetEnergy = getSegmentTargetEnergy(progress, effectiveCurve.segments);
+
+  const scoringCtx: ScoringContext = {
+    cfg,
+    targetEnergy,
+    prevTrack,
+    nextTrack,
+    genreCounts,
+    selectedCount: Math.max(1, musicItems.length - 1),
+    effectiveGenreWeights,
+    artistVoices,
+  };
+
+  let best = finalPool[0];
+  let bestScore = -Infinity;
+  for (const cand of finalPool) {
+    const s = scoreCandidateTrack(cand, scoringCtx);
+    if (s > bestScore) {
+      bestScore = s;
+      best = cand;
+    }
+  }
+
+  return trackToItem(best, false);
+}
+

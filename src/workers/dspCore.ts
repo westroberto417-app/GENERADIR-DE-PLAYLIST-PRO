@@ -27,6 +27,7 @@ export interface DspAnalyzeResponse {
   energyScore?: number;
   energyLevel?: EnergyLevel;
   intensity?: IntensityLevel;
+  brightness?: number;
   danceability?: number;
   danceabilityLabel?: DanceabilityLabel;
   valence?: number;
@@ -313,11 +314,13 @@ export function analyzeDspPcm(req: DspAnalyzeRequest): DspAnalyzeResponse {
 
     if (mode === 'fast-metadata-bpm') {
       const { bpm, confidence } = estimateFastDjBpm(pcmData, sampleRate);
+      const { brightness } = estimateSpectralFeatures(pcmData, sampleRate);
       return {
         id,
         ok: true,
         bpm,
         bpmConfidence: confidence,
+        brightness: Math.max(1, Math.min(100, Math.round(brightness * 100))),
       };
     }
 
@@ -390,6 +393,7 @@ export function analyzeDspPcm(req: DspAnalyzeRequest): DspAnalyzeResponse {
       energyScore,
       energyLevel,
       intensity,
+      brightness: Math.max(1, Math.min(100, Math.round(brightness * 100))),
       danceability,
       danceabilityLabel,
       valence,

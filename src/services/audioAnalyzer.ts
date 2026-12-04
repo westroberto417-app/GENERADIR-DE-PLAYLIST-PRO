@@ -1,7 +1,11 @@
 import { addActivityLog, db, getSettings, sessionFileRegistry } from '../db/database';
 import type { AnalysisMode, RmsThresholds, TrackRecord } from '../types/studio';
 import { analyzeDspPcm, type DspAnalyzeRequest, type DspAnalyzeResponse } from '../workers/dspCore';
+import { fetchElectronTrackFile, isElectronRuntime } from './electronNativeDisk';
 import { healFalseInaccessibleTracks, verifyAndRelinkFolder } from './fileAccessService';
+import { normalizeText } from './metadataParser';
+import { isFolderPathPendingConfirmation } from './radioboss';
+import { deduceGenreBySimilarity, estimateArtistVoice } from './voiceAndGenreInference';
 
 export interface AnalysisBatchProgress {
   status: 'idle' | 'running' | 'paused' | 'completed' | 'cancelled';
@@ -420,10 +424,14 @@ class AudioAnalyzerController {
     // Zero-decode fast path: in Metadata + Genre + BPM mode, if BPM is already tagged, skip audio decoding completely
     if (mode === 'fast-metadata-bpm' && preserveManualOrTagBpm) {
       const now = Date.now();
+      const voiceGuess =
+        track.voiceEstimated === false ? { voiceType: track.voiceType ?? null, estimated: false } : estimateArtistVoice(track.artist);
       return {
         missingSessionFile: false,
         record: {
           ...track,
+          voiceType: track.voiceEstimated === false ? track.voiceType ?? null : voiceGuess.voiceType,
+          voiceEstimated: track.voiceEstimated === false ? false : voiceGuess.estimated,
           accessible: true,
           bpmConfidence: track.bpmConfidence ?? 100,
           analysisStatus: 'analyzed',
@@ -435,7 +443,22 @@ class AudioAnalyzerController {
       };
     }
 
-    const file = sessionFileRegistry.get(track.id);
+    let file = sessionFileRegistry.get(track.id);
+    if (!file && isElectronRuntime()) {
+      const folder = await db.folders.get(track.folderId);
+      if (folder && !isFolderPathPendingConfirmation(folder)) {
+        const fetched = await fetchElectronTrackFile(
+          folder.windowsBasePath,
+          track.relativePath,
+          track.fileName,
+          folder.id
+        );
+        if (fetched) {
+          file = fetched;
+          sessionFileRegistry.set(track.id, fetched);
+        }
+      }
+    }
     if (!file) {
       // Do NOT corrupt accessible=false or overwrite with false error when browser dropped session handle
       return {
@@ -488,6 +511,11 @@ class AudioAnalyzerController {
       }
 
       const now = Date.now();
+      const voiceGuess =
+        track.voiceEstimated === false
+          ? { voiceType: track.voiceType ?? null, estimated: false }
+          : estimateArtistVoice(track.artist);
+
       if (mode === 'fast-metadata-bpm') {
         return {
           missingSessionFile: false,
@@ -497,6 +525,9 @@ class AudioAnalyzerController {
             sampleRate: track.sampleRate || decodedSr,
             bpm: preserveManualOrTagBpm ? track.bpm : dsp.bpm ?? null,
             bpmConfidence: preserveManualOrTagBpm ? 100 : dsp.bpmConfidence ?? null,
+            brightness: dsp.brightness ?? track.brightness ?? null,
+            voiceType: voiceGuess.voiceType,
+            voiceEstimated: voiceGuess.estimated,
             origins: {
               ...track.origins,
               bpm: preserveManualOrTagBpm ? track.origins.bpm : 'ANÁLISIS PCM',
@@ -523,11 +554,14 @@ class AudioAnalyzerController {
           energyScore: dsp.energyScore ?? null,
           energyLevel: dsp.energyLevel ?? null,
           intensity: dsp.intensity ?? null,
+          brightness: dsp.brightness ?? track.brightness ?? null,
           danceability: dsp.danceability ?? null,
           danceabilityLabel: dsp.danceabilityLabel ?? null,
           valence: dsp.valence ?? null,
           valenceLabel: dsp.valenceLabel ?? null,
           mood: track.origins.mood === 'MANUAL' ? track.mood : dsp.mood ?? 'Desconocido',
+          voiceType: voiceGuess.voiceType,
+          voiceEstimated: voiceGuess.estimated,
           origins: {
             ...track.origins,
             bpm: preserveManualOrTagBpm ? track.origins.bpm : 'ANÁLISIS PCM',
@@ -636,6 +670,16 @@ class AudioAnalyzerController {
       let skippedUnchanged = 0;
       let needsRelinkCount = 0;
 
+      const electronConfirmedFolders = new Set<string>();
+      if (isElectronRuntime()) {
+        const allFolders = await db.folders.toArray();
+        for (const f of allFolders) {
+          if (!isFolderPathPendingConfirmation(f)) {
+            electronConfirmedFolders.add(f.id);
+          }
+        }
+      }
+
       for (const track of tracks) {
         const sig = `${track.size}_${track.lastModified}`;
         const alreadyFullOrFast =
@@ -644,9 +688,12 @@ class AudioAnalyzerController {
           track.analyzedFileSignature === sig &&
           (mode === 'fast-metadata-bpm' || track.energyRmsDb !== null);
 
+        const canLoadFromDisk =
+          sessionFileRegistry.has(track.id) || electronConfirmedFolders.has(track.folderId);
+
         if (alreadyFullOrFast) {
           skippedUnchanged++;
-        } else if (trackNeedsAudioDecode(track, mode) && !sessionFileRegistry.has(track.id)) {
+        } else if (trackNeedsAudioDecode(track, mode) && !canLoadFromDisk) {
           needsRelinkCount++;
         } else if (!this.activeQueuedIds.has(track.id)) {
           this.activeQueuedIds.add(track.id);
@@ -770,6 +817,53 @@ class AudioAnalyzerController {
       await Promise.all(Array.from({ length: activeWorkers }, (_, idx) => runSlot(idx)));
       flushDb(true);
       await dbFlushChain;
+
+      // Apply saved artistVoices overrides & deduce missing genres by acoustic/metadata similarity
+      try {
+        const [allCatalog, latestSettings] = await Promise.all([db.tracks.toArray(), getSettings()]);
+        const voiceOverrides = latestSettings.artistVoices || {};
+        const updates: TrackRecord[] = [];
+        const labeledPool = allCatalog.filter(
+          (t) => !t.isSpotFolder && t.genre && t.genre !== 'Desconocido' && !t.genreEstimated
+        );
+
+        for (const t of allCatalog) {
+          if (t.isSpotFolder) continue;
+          let changed = false;
+          const next = { ...t };
+          const normArtist = normalizeText(t.artist);
+          if (normArtist && Object.prototype.hasOwnProperty.call(voiceOverrides, normArtist)) {
+            const overrideVal = voiceOverrides[normArtist] ?? null;
+            if (next.voiceType !== overrideVal || next.voiceEstimated !== false) {
+              next.voiceType = overrideVal;
+              next.voiceEstimated = false;
+              changed = true;
+            }
+          }
+          if (
+            (!next.genre || next.genre === 'Desconocido') &&
+            next.origins.genre !== 'MANUAL' &&
+            labeledPool.length > 0
+          ) {
+            const inferred = deduceGenreBySimilarity(next, labeledPool);
+            if (inferred) {
+              next.genre = inferred.genre;
+              next.genreEstimated = true;
+              next.origins = { ...next.origins, genre: 'ANÁLISIS PCM' };
+              changed = true;
+            }
+          }
+          if (changed) {
+            next.updatedAt = Date.now();
+            updates.push(next);
+          }
+        }
+        if (updates.length > 0) {
+          await db.tracks.bulkPut(updates);
+        }
+      } catch {
+        // non-fatal similarity enrichment
+      }
 
       const totalSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
       progress.tracksPerSec = Math.round(((progress.succeeded + progress.failed) / totalSec) * 10) / 10;

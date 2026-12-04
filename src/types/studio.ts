@@ -31,7 +31,47 @@ export type GenerationMode =
   | 'Combinado'
   | 'Progresivo';
 
-export type CurvePreset = 'Ascendente' | 'Pico central' | 'Descendente' | 'Onda radial' | 'Personalizada';
+export type VoiceType = 'female' | 'male' | 'group';
+
+export type TrackPreference = 'normal' | 'favorite' | 'never';
+
+export type TargetLimitType = 'duration' | 'count' | 'both' | 'sizeMb';
+
+export type CurvePreset =
+  | 'Automática'
+  | 'Equilibrada'
+  | 'Despertar'
+  | 'Tarde'
+  | 'Montaña'
+  | 'Fiesta'
+  | 'Relax'
+  | 'Noche'
+  | 'Ascendente'
+  | 'Pico central'
+  | 'Descendente'
+  | 'Onda radial'
+  | 'Personalizada';
+
+export type FixedCurvePreset = Exclude<CurvePreset, 'Automática' | 'Personalizada'>;
+
+export interface AutoCurveSlot {
+  startHour: number;
+  preset: FixedCurvePreset;
+}
+
+export interface VoiceWeightsConfig {
+  female: number;
+  male: number;
+  group: number;
+  alternateVoices: boolean;
+}
+
+export interface IntelligenceConfig {
+  genreVariety: number; // 0..100
+  smoothTransitions: number; // 0..100
+  styleContrast: number; // 0..100
+  surpriseFactor: number; // 0..100
+}
 
 export type PathExportMode = 'relative' | 'absolute' | 'multi-drive';
 
@@ -72,11 +112,16 @@ export interface TrackRecord {
   energyScore: number | null;
   energyLevel: EnergyLevel | null;
   intensity: IntensityLevel | null;
+  brightness?: number | null;
   danceability: number | null;
   danceabilityLabel: DanceabilityLabel | null;
   valence: number | null;
   valenceLabel: ValenceLabel | null;
   mood: string;
+  voiceType?: VoiceType | null;
+  voiceEstimated?: boolean;
+  preference?: TrackPreference;
+  genreEstimated?: boolean;
   origins: TrackOrigins;
   analysisStatus: 'pending' | 'analyzed' | 'error';
   analysisError?: string;
@@ -116,6 +161,10 @@ export interface PlaylistItem {
   duration: number;
   bpm: number | null;
   intensity: IntensityLevel | null;
+  energyScore?: number | null;
+  brightness?: number | null;
+  voiceType?: VoiceType | null;
+  size?: number;
   genre: string;
   folderId: string;
   relativePath: string;
@@ -163,25 +212,40 @@ export interface ScheduledTask {
   time: string;
   extraTimes?: string[];
   daysOfWeek: number[];
+  templateId?: string;
   sourceScope?: 'all' | 'folder';
   sourceFolderId?: string;
   mode?: GenerationMode;
+  progressiveCurve?: ProgressiveCurveConfig;
   noRepeatTracks?: boolean;
   noRepeatArtists?: boolean;
   respectAntiRepeat?: boolean;
   antiRepeatHours?: number;
   artistSeparation?: number;
+  albumSeparation?: number;
+  maxTrackDurationSec?: number | null;
   allowedGenres: string[];
   excludedGenres: string[];
+  genreWeights?: Record<string, number>;
   decades?: string[];
+  years?: number[];
+  includedArtists?: string[];
+  excludedArtists?: string[];
   mood: string;
+  moods?: string[];
   bpmMin: number | null;
   bpmMax: number | null;
+  energyMin?: number | null;
+  energyMax?: number | null;
+  energyLevels?: EnergyLevel[];
   intensities: IntensityLevel[];
+  voiceWeights?: VoiceWeightsConfig;
+  intelligence?: IntelligenceConfig;
   spots?: SpotsMixerConfig;
-  targetType: 'duration' | 'count' | 'both';
+  targetType: TargetLimitType;
   targetDurationMin: number;
   targetCount: number;
+  targetSizeMb?: number;
   format: 'm3u8' | 'm3u';
   pathMode: PathExportMode;
   outputFileName?: string;
@@ -232,6 +296,9 @@ export interface AppSettings {
   defaultExportSubfolder: string;
   rmsThresholds: RmsThresholds;
   customGenres: string[];
+  genreWeights?: Record<string, number>;
+  artistVoices?: Record<string, VoiceType | null>;
+  autoCurveSchedule?: AutoCurveSlot[];
   desktopBridgeUrl: string;
   autoBackgroundAnalysis: boolean;
   defaultAnalysisMode: AnalysisMode;
@@ -257,13 +324,15 @@ export interface PlaylistGeneratorConfig {
   templateId: string;
   sourceScope?: 'all' | 'folder';
   sourceFolderId?: string;
-  targetType: 'duration' | 'count' | 'both';
+  targetType: TargetLimitType;
   targetDurationMin: number;
   targetCount: number;
+  targetSizeMb?: number;
   mode: GenerationMode;
   progressiveCurve: ProgressiveCurveConfig;
   allowedGenres: string[];
   excludedGenres: string[];
+  genreWeights?: Record<string, number>;
   decades: string[];
   years?: number[];
   includedArtists: string[];
@@ -275,12 +344,16 @@ export interface PlaylistGeneratorConfig {
   energyLevels?: EnergyLevel[];
   intensities: IntensityLevel[];
   moods: string[];
+  voiceWeights?: VoiceWeightsConfig;
+  intelligence?: IntelligenceConfig;
   noRepeatTracks?: boolean;
   noRepeatArtists?: boolean;
   respectAntiRepeat: boolean;
   antiRepeatHours: number;
   fallbackToOldestOnExhaust?: boolean;
   artistSeparation: number;
+  albumSeparation?: number;
+  maxTrackDurationSec?: number | null;
   spots: SpotsMixerConfig;
 }
 
@@ -329,10 +402,39 @@ export const SUPPORTED_AUDIO_EXTENSIONS = [
   '.wma',
 ] as const;
 
-export const CURVE_PRESETS: Record<Exclude<CurvePreset, 'Personalizada'>, [number, number, number, number]> = {
-  'Ascendente': [28, 52, 76, 92],
+export const DEFAULT_AUTO_CURVE_SCHEDULE: AutoCurveSlot[] = [
+  { startHour: 6, preset: 'Despertar' },
+  { startHour: 10, preset: 'Equilibrada' },
+  { startHour: 14, preset: 'Tarde' },
+  { startHour: 19, preset: 'Fiesta' },
+  { startHour: 22, preset: 'Noche' },
+];
+
+export const DEFAULT_VOICE_WEIGHTS: VoiceWeightsConfig = {
+  female: 3,
+  male: 3,
+  group: 3,
+  alternateVoices: true,
+};
+
+export const DEFAULT_INTELLIGENCE_CONFIG: IntelligenceConfig = {
+  genreVariety: 65,
+  smoothTransitions: 75,
+  styleContrast: 35,
+  surpriseFactor: 25,
+};
+
+export const CURVE_PRESETS: Record<FixedCurvePreset, [number, number, number, number]> = {
+  Equilibrada: [54, 58, 56, 54],
+  Despertar: [28, 48, 68, 82],
+  Tarde: [62, 65, 64, 62],
+  Montaña: [32, 74, 92, 42],
+  Fiesta: [68, 84, 95, 86],
+  Relax: [42, 34, 28, 22],
+  Noche: [58, 44, 30, 20],
+  Ascendente: [28, 52, 76, 92],
   'Pico central': [35, 68, 92, 48],
-  'Descendente': [88, 68, 46, 25],
+  Descendente: [88, 68, 46, 25],
   'Onda radial': [38, 82, 45, 86],
 };
 

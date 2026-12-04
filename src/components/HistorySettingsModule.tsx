@@ -35,6 +35,7 @@ import {
 import { downloadTextFile, normalizeWindowsFolderPath } from '../services/radioboss';
 import {
   buildDesktopBridgePyScript,
+  buildExeInstallerBat,
   buildStartBridgeBat,
   buildStartupInstallerBat,
 } from '../services/windowsBridgeKit';
@@ -74,6 +75,32 @@ export const HistorySettingsModule: React.FC = () => {
   const [bridgeStatus, setBridgeStatus] = useState<DesktopBridgeStatus | null>(null);
   const [offlineState, setOfflineState] = useState<OfflineReadinessState | null>(null);
   const [warmingOffline, setWarmingOffline] = useState(false);
+  const [updatingWebApp, setUpdatingWebApp] = useState(false);
+
+  const handleForceWebAppUpdate = async () => {
+    setUpdatingWebApp(true);
+    try {
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg) {
+          await reg.update().catch(() => {});
+          if (reg.waiting) {
+            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          }
+        }
+      }
+      if (typeof window !== 'undefined' && 'caches' in window) {
+        const keys = await window.caches.keys();
+        await Promise.all(keys.map((k) => window.caches.delete(k)));
+      }
+      showToast('success', 'Caché limpiada. Recargando la última versión de la aplicación...');
+      window.setTimeout(() => window.location.reload(), 650);
+    } catch {
+      showToast('warning', 'No se pudo comprobar la actualización automática; recarga la página.');
+    } finally {
+      setUpdatingWebApp(false);
+    }
+  };
 
   const [historySubView, setHistorySubView] = useState<'operations' | 'usage'>('operations');
   const [logCategoryFilter, setLogCategoryFilter] = useState<'all' | ActivityLogEntry['category']>('all');
@@ -789,32 +816,78 @@ export const HistorySettingsModule: React.FC = () => {
                   >
                     Activar_Inicio_Con_Windows.bat
                   </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadTextFile(
+                        'Crear_Instalador_EXE.bat',
+                        buildExeInstallerBat(),
+                        'text/plain;charset=utf-8'
+                      )
+                    }
+                    className="rounded border border-violet-500/40 bg-violet-500/15 px-2.5 py-1 text-[11px] font-medium text-violet-200 hover:bg-violet-500/25 cursor-pointer"
+                    title="Descarga este archivo, colócalo dentro de la carpeta del código descomprimido y haz doble clic para generar el .exe"
+                  >
+                    Crear_Instalador_EXE.bat
+                  </button>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Offline Independence & Local PWA Storage */}
+          {/* Offline Independence & Local PWA Storage + Windows Update Guide */}
           <div className="rounded-xl border border-slate-800/80 bg-[#101726] p-5 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-1">
-                <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2 flex-wrap">
                   <WifiOff className="w-4 h-4 text-emerald-400" />
-                  Independencia de Internet y Operación 100% Offline
+                  <span>Independencia de Internet, Versión y Actualización Windows</span>
+                  <span className="rounded border border-cyan-500/40 bg-cyan-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-cyan-200">
+                    v1.1.0
+                  </span>
                 </h3>
                 <p className="text-slate-400">
                   Tipografías, motor DSP Web Audio, analizador en Web Workers, generador inteligente, programador automático, exportación RadioBOSS y base IndexedDB se ejecutan localmente sin servidores externos.
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={warmingOffline}
-                onClick={() => void handlePrepareOffline()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50 shrink-0 cursor-pointer"
-              >
-                <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                {warmingOffline ? 'Verificando caché...' : 'Preparar y verificar modo offline'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={updatingWebApp}
+                  onClick={() => void handleForceWebAppUpdate()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 cursor-pointer"
+                  title="Limpia cachés locales y recarga la última versión instalada en Edge / Chrome"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-cyan-400" />
+                  {updatingWebApp ? 'Actualizando...' : 'Actualizar App Web / PWA'}
+                </button>
+                <button
+                  type="button"
+                  disabled={warmingOffline}
+                  onClick={() => void handlePrepareOffline()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer"
+                >
+                  <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                  {warmingOffline ? 'Verificando caché...' : 'Preparar y verificar modo offline'}
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-violet-500/30 bg-violet-500/5 p-3 text-xs text-slate-300 space-y-1.5">
+              <p className="font-semibold text-violet-200">
+                Cómo actualizar tu aplicación instalada en Windows (.EXE):
+              </p>
+              <ol className="list-decimal list-inside space-y-1 text-slate-300">
+                <li>
+                  En Google AI Studio, haz clic en el botón superior <strong>Download app</strong> (icono de descarga) para bajar el ZIP más reciente del proyecto.
+                </li>
+                <li>
+                  Descomprime ese ZIP nuevo en una <strong>carpeta limpia</strong> (sin mezclar con descargas viejas) y cierra tu app de Windows si estaba abierta.
+                </li>
+                <li>
+                  Haz doble clic en <span className="font-mono text-violet-200">Crear_Instalador_EXE.bat</span> dentro de la carpeta descomprimida y ejecuta el nuevo <span className="font-mono text-emerald-300">SMART PLAYLIST AI STUDIO Setup 1.1.0.exe</span> en <span className="font-mono text-slate-200">dist-electron</span>. Tus carpetas, voces, pesos y programación se conservan automáticamente.
+                </li>
+              </ol>
             </div>
 
             {offlineState && (

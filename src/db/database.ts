@@ -1,14 +1,15 @@
 import Dexie, { type Table } from 'dexie';
-import type {
-  ActivityLogEntry,
-  AppSettings,
-  FolderHandleRecord,
-  GeneratorProfile,
-  LinkedFolder,
-  SavedPlaylist,
-  ScheduledTask,
-  TrackRecord,
-  UsageHistoryEntry,
+import {
+  DEFAULT_AUTO_CURVE_SCHEDULE,
+  type ActivityLogEntry,
+  type AppSettings,
+  type FolderHandleRecord,
+  type GeneratorProfile,
+  type LinkedFolder,
+  type SavedPlaylist,
+  type ScheduledTask,
+  type TrackRecord,
+  type UsageHistoryEntry,
 } from '../types/studio';
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -42,6 +43,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     'Jazz',
     'Clásicos',
   ],
+  genreWeights: {},
+  artistVoices: {},
+  autoCurveSchedule: DEFAULT_AUTO_CURVE_SCHEDULE,
   desktopBridgeUrl: 'http://127.0.0.1:8765',
   autoBackgroundAnalysis: true,
   defaultAnalysisMode: 'fast-metadata-bpm',

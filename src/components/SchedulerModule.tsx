@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
@@ -11,6 +11,7 @@ import {
   Edit3,
   FolderCheck,
   FolderOpen,
+  FolderPlus,
   HardDrive,
   Info,
   Palette,
@@ -18,7 +19,9 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
+  Shuffle,
   Trash2,
   Wand2,
   X,
@@ -26,8 +29,17 @@ import {
 import { addActivityLog, db } from '../db/database';
 import { useStudio } from '../context/StudioContext';
 import { desktopBridge } from '../services/desktopBridge';
-import { isCrossOriginSubframe } from '../services/fileAccessService';
-import { extractLibraryFacets } from '../services/libraryFacetsAndTemplates';
+import { isElectronRuntime } from '../services/electronNativeDisk';
+import {
+  isCrossOriginSubframe,
+  supportsFileSystemAccess,
+} from '../services/fileAccessService';
+import {
+  buildLibraryTemplates,
+  extractLibraryFacets,
+} from '../services/libraryFacetsAndTemplates';
+import { normalizeText } from '../services/metadataParser';
+import { matchesTrackFilters } from '../services/playlistEngine';
 import { downloadTextFile } from '../services/radioboss';
 import {
   buildDesktopBridgePyScript,
@@ -47,12 +59,21 @@ import {
   resolveScheduledOutputFilename,
   type SchedulerDirectoryStatus,
 } from '../services/schedulerService';
+import { resolveEffectiveCurve } from '../services/voiceAndGenreInference';
 import {
+  CURVE_PRESETS,
+  DEFAULT_INTELLIGENCE_CONFIG,
+  DEFAULT_VOICE_WEIGHTS,
+  ENERGY_LEVELS,
   INTENSITY_LEVELS,
   MOOD_OPTIONS,
+  type EnergyLevel,
+  type FixedCurvePreset,
   type GenerationMode,
+  type GeneratorProfile,
   type IntensityLevel,
   type PathExportMode,
+  type PlaylistGeneratorConfig,
   type ScheduledTask,
   type SpotRotationMode,
 } from '../types/studio';
@@ -66,6 +87,7 @@ import {
   saveCustomGenreColors,
 } from '../utils/genreColors';
 import { ConfirmDialog } from './ConfirmDialog';
+import { ProgressiveCurveCanvas } from './ProgressiveCurveCanvas';
 
 const DAYS_ES = [
   { id: 1, short: 'Lun' },
@@ -94,11 +116,15 @@ export const SchedulerModule: React.FC = () => {
     schedules,
     settings,
     folders,
+    generatorProfiles,
+    usageHistory,
     activityLogs,
     generatorConfig,
     schedulerGlobalDirStatus,
     nextScheduledOccurrence,
     runSchedulerCheckNow,
+    importFolderViaPicker,
+    importFilesViaInput,
     refreshAll,
     updateSettings,
     showToast,
@@ -107,10 +133,12 @@ export const SchedulerModule: React.FC = () => {
     syncDesktopBridgeNow,
   } = useStudio();
 
+  const musicFolderInputRef = useRef<HTMLInputElement>(null);
+  const spotFolderInputRef = useRef<HTMLInputElement>(null);
+
   const musicTracks = useMemo(() => tracks.filter((t) => !t.isSpotFolder), [tracks]);
   const musicFolders = useMemo(() => folders.filter((f) => f.role === 'music'), [folders]);
   const spotFolders = useMemo(() => folders.filter((f) => f.role === 'spots'), [folders]);
-  const libraryFacets = useMemo(() => extractLibraryFacets(musicTracks), [musicTracks]);
 
   const [globalDirStatus, setGlobalDirStatus] = useState<SchedulerDirectoryStatus>(
     schedulerGlobalDirStatus
@@ -128,6 +156,7 @@ export const SchedulerModule: React.FC = () => {
   const [extraTimeDraft, setExtraTimeDraft] = useState('14:00');
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   const inSubframe = useMemo(() => isCrossOriginSubframe(), []);
+  const runningInElectron = useMemo(() => isElectronRuntime(), []);
 
   const [isVisualCollapsed, setIsVisualCollapsed] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -197,22 +226,39 @@ export const SchedulerModule: React.FC = () => {
     time: '09:00',
     extraTimes: [],
     daysOfWeek: [1, 2, 3, 4, 5],
+    templateId: '',
     sourceScope: 'all',
     sourceFolderId: musicFolders[0]?.id || '',
     mode: 'Combinado',
+    progressiveCurve: {
+      preset: 'Automática',
+      segments: [...resolveEffectiveCurve({ preset: 'Automática', segments: [50, 50, 50, 50] }, settings.autoCurveSchedule).segments],
+    },
     noRepeatTracks: true,
     noRepeatArtists: true,
     respectAntiRepeat: true,
     antiRepeatHours: settings.antiRepeatHours,
     fallbackToOldestOnExhaust: true,
     artistSeparation: settings.artistSeparation,
+    albumSeparation: 1,
+    maxTrackDurationSec: null,
     allowedGenres: [],
     excludedGenres: [],
+    genreWeights: settings.genreWeights ? { ...settings.genreWeights } : {},
     decades: [],
+    years: [],
+    includedArtists: [],
+    excludedArtists: [],
     mood: '',
+    moods: [],
     bpmMin: null,
     bpmMax: null,
+    energyMin: null,
+    energyMax: null,
+    energyLevels: [],
     intensities: [],
+    voiceWeights: { ...DEFAULT_VOICE_WEIGHTS },
+    intelligence: { ...DEFAULT_INTELLIGENCE_CONFIG },
     spots: {
       enabled: false,
       spotFolderId: spotFolders[0]?.id || '',
@@ -223,6 +269,7 @@ export const SchedulerModule: React.FC = () => {
     targetType: 'duration',
     targetDurationMin: 60,
     targetCount: 18,
+    targetSizeMb: 250,
     format: settings.defaultFormat,
     pathMode: settings.defaultPathMode,
     outputFileName: 'Bloque_Programado',
@@ -238,6 +285,257 @@ export const SchedulerModule: React.FC = () => {
 
   const [form, setForm] = useState<Omit<ScheduledTask, 'id' | 'lastRunAt'>>(buildDefaultForm);
 
+  const toggleSelection = <T,>(arr: T[], val: T): T[] =>
+    arr.includes(val) ? arr.filter((x) => x !== val) : [...arr, val];
+
+  const scopedFormTracks = useMemo(() => {
+    if (form.sourceScope === 'folder' && form.sourceFolderId) {
+      return musicTracks.filter((t) => t.folderId === form.sourceFolderId);
+    }
+    return musicTracks;
+  }, [musicTracks, form.sourceScope, form.sourceFolderId]);
+
+  const scopedFacets = useMemo(() => extractLibraryFacets(scopedFormTracks), [scopedFormTracks]);
+  const scopedTemplates = useMemo(
+    () => buildLibraryTemplates(scopedFormTracks, scopedFacets),
+    [scopedFormTracks, scopedFacets]
+  );
+
+  const formAsGeneratorConfig = useMemo<PlaylistGeneratorConfig>(
+    () => ({
+      name: form.name,
+      templateId: form.templateId || '',
+      sourceScope: form.sourceScope || 'all',
+      sourceFolderId: form.sourceFolderId || '',
+      targetType: form.targetType,
+      targetDurationMin: form.targetDurationMin,
+      targetCount: form.targetCount,
+      targetSizeMb: form.targetSizeMb ?? 250,
+      mode: form.mode || 'Combinado',
+      progressiveCurve: form.progressiveCurve || {
+        preset: 'Automática',
+        segments: [...CURVE_PRESETS.Equilibrada] as [number, number, number, number],
+      },
+      allowedGenres: form.allowedGenres || [],
+      excludedGenres: form.excludedGenres || [],
+      genreWeights: form.genreWeights || settings.genreWeights || {},
+      decades: form.decades || [],
+      years: form.years || [],
+      includedArtists: form.includedArtists || [],
+      excludedArtists: form.excludedArtists || [],
+      bpmMin: form.bpmMin,
+      bpmMax: form.bpmMax,
+      energyMin: form.energyMin ?? null,
+      energyMax: form.energyMax ?? null,
+      energyLevels: form.energyLevels || [],
+      intensities: form.intensities || [],
+      moods:
+        form.moods && form.moods.length > 0
+          ? form.moods
+          : form.mood && form.mood !== 'Todos'
+          ? [form.mood]
+          : [],
+      voiceWeights: form.voiceWeights || { ...DEFAULT_VOICE_WEIGHTS },
+      intelligence: form.intelligence || { ...DEFAULT_INTELLIGENCE_CONFIG },
+      noRepeatTracks: form.noRepeatTracks !== false,
+      noRepeatArtists: form.noRepeatArtists !== false,
+      respectAntiRepeat: form.respectAntiRepeat ?? true,
+      antiRepeatHours:
+        typeof form.antiRepeatHours === 'number'
+          ? form.antiRepeatHours
+          : settings.antiRepeatHours,
+      fallbackToOldestOnExhaust: form.fallbackToOldestOnExhaust !== false,
+      artistSeparation:
+        typeof form.artistSeparation === 'number'
+          ? form.artistSeparation
+          : settings.artistSeparation,
+      albumSeparation: typeof form.albumSeparation === 'number' ? form.albumSeparation : 1,
+      maxTrackDurationSec: form.maxTrackDurationSec ?? null,
+      spots: form.spots || {
+        enabled: false,
+        spotFolderId: spotFolders[0]?.id || '',
+        everyNSongs: 3,
+        rotationMode: 'random-no-repeat',
+        insertIntroAtStart: true,
+      },
+    }),
+    [form, settings.antiRepeatHours, settings.artistSeparation, settings.genreWeights, spotFolders]
+  );
+
+  const modalEligibleStats = useMemo(() => {
+    const matching = scopedFormTracks.filter(
+      (t) =>
+        t.accessible &&
+        matchesTrackFilters(
+          t,
+          formAsGeneratorConfig,
+          formAsGeneratorConfig.genreWeights,
+          settings.artistVoices
+        )
+    );
+    const hours = formAsGeneratorConfig.antiRepeatHours;
+    const cutoff = Date.now() - hours * 3600 * 1000;
+    const recentIds = new Set(
+      usageHistory.filter((u) => u.usedAt >= cutoff).map((u) => u.trackId)
+    );
+    const eligible =
+      formAsGeneratorConfig.respectAntiRepeat && hours > 0
+        ? matching.filter((t) => !recentIds.has(t.id))
+        : matching;
+    return {
+      matchingCount: matching.length,
+      eligibleCount: eligible.length,
+    };
+  }, [scopedFormTracks, formAsGeneratorConfig, usageHistory]);
+
+  const hasActiveModalFilters = Boolean(
+    form.templateId ||
+      form.sourceScope === 'folder' ||
+      form.allowedGenres.length > 0 ||
+      form.excludedGenres.length > 0 ||
+      (form.decades?.length || 0) > 0 ||
+      (form.years?.length || 0) > 0 ||
+      (form.includedArtists?.length || 0) > 0 ||
+      (form.excludedArtists?.length || 0) > 0 ||
+      form.bpmMin !== null ||
+      form.bpmMax !== null ||
+      (form.energyLevels?.length || 0) > 0 ||
+      form.intensities.length > 0 ||
+      (form.moods?.length || 0) > 0 ||
+      Boolean(form.mood)
+  );
+
+  const combinedMoodOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const result: Array<{ value: string; count: number }> = [];
+    for (const m of scopedFacets.moods) {
+      const k = normalizeText(m.value);
+      if (!seen.has(k)) {
+        seen.add(k);
+        result.push({ value: m.value, count: m.count });
+      }
+    }
+    for (const m of MOOD_OPTIONS) {
+      const k = normalizeText(m);
+      if (!seen.has(k)) {
+        seen.add(k);
+        result.push({ value: m, count: 0 });
+      }
+    }
+    return result;
+  }, [scopedFacets.moods]);
+
+  const applyTemplateToForm = (tplId: string) => {
+    const tpl = scopedTemplates.find((t) => t.id === tplId);
+    if (!tpl) return;
+    const p = tpl.patch;
+    setForm((prev) => {
+      const nextMoods = p.moods ? [...p.moods] : [];
+      return {
+        ...prev,
+        templateId: tplId,
+        mode: p.mode || prev.mode,
+        progressiveCurve: p.progressiveCurve
+          ? {
+              preset: p.progressiveCurve.preset,
+              segments: [...p.progressiveCurve.segments] as [number, number, number, number],
+            }
+          : prev.progressiveCurve,
+        targetType: p.targetType || prev.targetType,
+        targetDurationMin: p.targetDurationMin ?? prev.targetDurationMin,
+        targetCount: p.targetCount ?? prev.targetCount,
+        allowedGenres: p.allowedGenres ? [...p.allowedGenres] : [],
+        excludedGenres: p.excludedGenres ? [...p.excludedGenres] : [],
+        decades: p.decades ? [...p.decades] : [],
+        years: p.years ? [...p.years] : [],
+        includedArtists: p.includedArtists ? [...p.includedArtists] : [],
+        excludedArtists: p.excludedArtists ? [...p.excludedArtists] : [],
+        bpmMin: p.bpmMin ?? null,
+        bpmMax: p.bpmMax ?? null,
+        energyMin: p.energyMin ?? null,
+        energyMax: p.energyMax ?? null,
+        energyLevels: p.energyLevels ? [...p.energyLevels] : [],
+        intensities: p.intensities ? [...p.intensities] : [],
+        moods: nextMoods,
+        mood: nextMoods[0] || '',
+      };
+    });
+    showToast('info', `Plantilla "${tpl.name}" aplicada (${tpl.matchingCount ?? 0} pistas).`);
+  };
+
+  const applyProfileToForm = (prof: GeneratorProfile) => {
+    const c = prof.config;
+    setForm((f) => ({
+      ...f,
+      templateId: c.templateId || '',
+      sourceScope: c.sourceScope || 'all',
+      sourceFolderId: c.sourceFolderId || f.sourceFolderId,
+      mode: c.mode,
+      progressiveCurve: c.progressiveCurve
+        ? {
+            preset: c.progressiveCurve.preset,
+            segments: [...c.progressiveCurve.segments] as [number, number, number, number],
+          }
+        : f.progressiveCurve,
+      noRepeatTracks: c.noRepeatTracks !== false,
+      noRepeatArtists: Boolean(c.noRepeatArtists),
+      respectAntiRepeat: c.respectAntiRepeat,
+      antiRepeatHours: c.antiRepeatHours,
+      fallbackToOldestOnExhaust: c.fallbackToOldestOnExhaust ?? f.fallbackToOldestOnExhaust,
+      artistSeparation: c.artistSeparation,
+      albumSeparation: c.albumSeparation ?? f.albumSeparation ?? 1,
+      maxTrackDurationSec: c.maxTrackDurationSec ?? null,
+      allowedGenres: [...c.allowedGenres],
+      excludedGenres: [...c.excludedGenres],
+      genreWeights: c.genreWeights ? { ...c.genreWeights } : f.genreWeights,
+      decades: [...c.decades],
+      years: [...(c.years || [])],
+      includedArtists: [...c.includedArtists],
+      excludedArtists: [...c.excludedArtists],
+      moods: [...c.moods],
+      mood: c.moods[0] || '',
+      bpmMin: c.bpmMin,
+      bpmMax: c.bpmMax,
+      energyMin: c.energyMin ?? null,
+      energyMax: c.energyMax ?? null,
+      energyLevels: [...(c.energyLevels || [])],
+      intensities: [...c.intensities],
+      voiceWeights: c.voiceWeights ? { ...c.voiceWeights } : f.voiceWeights,
+      intelligence: c.intelligence ? { ...c.intelligence } : f.intelligence,
+      spots: { ...c.spots },
+      targetType: c.targetType,
+      targetDurationMin: c.targetDurationMin,
+      targetCount: c.targetCount,
+      targetSizeMb: c.targetSizeMb ?? f.targetSizeMb ?? 250,
+    }));
+    showToast('info', `Perfil guardado "${prof.name}" cargado en esta programación.`);
+  };
+
+  const resetFormMusicFilters = () => {
+    setForm((f) => ({
+      ...f,
+      templateId: '',
+      sourceScope: 'all',
+      sourceFolderId: '',
+      allowedGenres: [],
+      excludedGenres: [],
+      decades: [],
+      years: [],
+      includedArtists: [],
+      excludedArtists: [],
+      bpmMin: null,
+      bpmMax: null,
+      energyMin: null,
+      energyMax: null,
+      energyLevels: [],
+      intensities: [],
+      moods: [],
+      mood: '',
+      maxTrackDurationSec: null,
+    }));
+    showToast('info', 'Filtros musicales limpiados para usar todo el catálogo.');
+  };
+
   const openCreate = () => {
     const newId = `sch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setEditingTask(null);
@@ -248,6 +546,12 @@ export const SchedulerModule: React.FC = () => {
   };
 
   const openEdit = async (t: ScheduledTask) => {
+    const migratedMoods =
+      t.moods && t.moods.length > 0
+        ? [...t.moods]
+        : t.mood && t.mood !== 'Todos'
+        ? [t.mood]
+        : [];
     setEditingTask(t);
     setDraftTaskId(t.id);
     setForm({
@@ -257,9 +561,19 @@ export const SchedulerModule: React.FC = () => {
       time: t.time,
       extraTimes: [...(t.extraTimes || [])],
       daysOfWeek: [...t.daysOfWeek],
+      templateId: t.templateId || '',
       sourceScope: t.sourceScope || 'all',
       sourceFolderId: t.sourceFolderId || musicFolders[0]?.id || '',
       mode: t.mode || 'Combinado',
+      progressiveCurve: t.progressiveCurve
+        ? {
+            preset: t.progressiveCurve.preset,
+            segments: [...t.progressiveCurve.segments] as [number, number, number, number],
+          }
+        : {
+            preset: 'Automática',
+            segments: [...CURVE_PRESETS.Equilibrada] as [number, number, number, number],
+          },
       noRepeatTracks: t.noRepeatTracks !== false,
       noRepeatArtists: t.noRepeatArtists !== false,
       respectAntiRepeat: t.respectAntiRepeat ?? true,
@@ -268,13 +582,25 @@ export const SchedulerModule: React.FC = () => {
       fallbackToOldestOnExhaust: t.fallbackToOldestOnExhaust !== false,
       artistSeparation:
         typeof t.artistSeparation === 'number' ? t.artistSeparation : settings.artistSeparation,
+      albumSeparation: typeof t.albumSeparation === 'number' ? t.albumSeparation : 1,
+      maxTrackDurationSec: t.maxTrackDurationSec ?? null,
       allowedGenres: [...t.allowedGenres],
       excludedGenres: [...t.excludedGenres],
+      genreWeights: t.genreWeights ? { ...t.genreWeights } : settings.genreWeights ? { ...settings.genreWeights } : {},
       decades: [...(t.decades || [])],
-      mood: t.mood,
+      years: [...(t.years || [])],
+      includedArtists: [...(t.includedArtists || [])],
+      excludedArtists: [...(t.excludedArtists || [])],
+      mood: migratedMoods[0] || '',
+      moods: migratedMoods,
       bpmMin: t.bpmMin,
       bpmMax: t.bpmMax,
+      energyMin: t.energyMin ?? null,
+      energyMax: t.energyMax ?? null,
+      energyLevels: [...(t.energyLevels || [])],
       intensities: [...t.intensities],
+      voiceWeights: t.voiceWeights ? { ...t.voiceWeights } : { ...DEFAULT_VOICE_WEIGHTS },
+      intelligence: t.intelligence ? { ...t.intelligence } : { ...DEFAULT_INTELLIGENCE_CONFIG },
       spots: t.spots
         ? { ...t.spots }
         : {
@@ -287,6 +613,7 @@ export const SchedulerModule: React.FC = () => {
       targetType: t.targetType,
       targetDurationMin: t.targetDurationMin,
       targetCount: t.targetCount,
+      targetSizeMb: t.targetSizeMb ?? 250,
       format: t.format,
       pathMode: t.pathMode,
       outputFileName: t.outputFileName ?? t.name.replace(/\s+/g, '_'),
@@ -304,27 +631,54 @@ export const SchedulerModule: React.FC = () => {
   const handleImportFromGenerator = () => {
     setForm((f) => ({
       ...f,
+      templateId: generatorConfig.templateId || '',
       sourceScope: generatorConfig.sourceScope || 'all',
       sourceFolderId: generatorConfig.sourceFolderId || f.sourceFolderId,
       mode: generatorConfig.mode,
+      progressiveCurve: generatorConfig.progressiveCurve
+        ? {
+            preset: generatorConfig.progressiveCurve.preset,
+            segments: [...generatorConfig.progressiveCurve.segments] as [
+              number,
+              number,
+              number,
+              number
+            ],
+          }
+        : f.progressiveCurve,
       noRepeatTracks: generatorConfig.noRepeatTracks !== false,
       noRepeatArtists: Boolean(generatorConfig.noRepeatArtists),
       respectAntiRepeat: generatorConfig.respectAntiRepeat,
       antiRepeatHours: generatorConfig.antiRepeatHours,
+      fallbackToOldestOnExhaust:
+        generatorConfig.fallbackToOldestOnExhaust ?? f.fallbackToOldestOnExhaust,
       artistSeparation: generatorConfig.artistSeparation,
+      albumSeparation: generatorConfig.albumSeparation ?? 1,
+      maxTrackDurationSec: generatorConfig.maxTrackDurationSec ?? null,
       allowedGenres: [...generatorConfig.allowedGenres],
       excludedGenres: [...generatorConfig.excludedGenres],
+      genreWeights: generatorConfig.genreWeights ? { ...generatorConfig.genreWeights } : f.genreWeights,
       decades: [...generatorConfig.decades],
+      years: [...(generatorConfig.years || [])],
+      includedArtists: [...generatorConfig.includedArtists],
+      excludedArtists: [...generatorConfig.excludedArtists],
+      moods: [...generatorConfig.moods],
       mood: generatorConfig.moods[0] || '',
       bpmMin: generatorConfig.bpmMin,
       bpmMax: generatorConfig.bpmMax,
+      energyMin: generatorConfig.energyMin ?? null,
+      energyMax: generatorConfig.energyMax ?? null,
+      energyLevels: [...(generatorConfig.energyLevels || [])],
       intensities: [...generatorConfig.intensities],
+      voiceWeights: generatorConfig.voiceWeights ? { ...generatorConfig.voiceWeights } : f.voiceWeights,
+      intelligence: generatorConfig.intelligence ? { ...generatorConfig.intelligence } : f.intelligence,
       spots: { ...generatorConfig.spots },
       targetType: generatorConfig.targetType,
       targetDurationMin: generatorConfig.targetDurationMin,
       targetCount: generatorConfig.targetCount,
+      targetSizeMb: generatorConfig.targetSizeMb ?? 250,
     }));
-    showToast('info', 'Reglas del Generador Inteligente importadas a esta programación.');
+    showToast('info', 'Todas las reglas del Generador Inteligente importadas a esta programación.');
   };
 
   const handlePickGlobalFolder = async () => {
@@ -412,6 +766,13 @@ export const SchedulerModule: React.FC = () => {
       JSON.stringify(editingTask.daysOfWeek || []) !== JSON.stringify(form.daysOfWeek || []) ||
       (!editingTask.enabled && form.enabled);
 
+    const normalizedMoods =
+      form.moods && form.moods.length > 0
+        ? form.moods
+        : form.mood && form.mood !== 'Todos'
+        ? [form.mood]
+        : [];
+
     const task: ScheduledTask = {
       id,
       lastRunAt: editingTask?.lastRunAt ?? null,
@@ -425,6 +786,8 @@ export const SchedulerModule: React.FC = () => {
       lastDiskWritePath: editingTask?.lastDiskWritePath,
       lastDiskWriteAt: editingTask?.lastDiskWriteAt ?? null,
       ...form,
+      mood: normalizedMoods[0] || '',
+      moods: normalizedMoods,
       name: cleanName,
       outputFileName: cleanOutName,
       outputFolderName: resolvedFolderName || 'Playlists',
@@ -518,9 +881,56 @@ export const SchedulerModule: React.FC = () => {
   );
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 min-w-0">
+      <input
+        ref={musicFolderInputRef}
+        type="file"
+        multiple
+        // @ts-expect-error webkitdirectory
+        webkitdirectory=""
+        className="hidden"
+        onChange={async (e) => {
+          if (e.target.files?.length) {
+            const folder = await importFilesViaInput(e.target.files, 'music', 'Música');
+            if (folder) {
+              setForm((f) => ({
+                ...f,
+                sourceScope: 'folder',
+                sourceFolderId: folder.id,
+              }));
+            }
+            e.target.value = '';
+          }
+        }}
+      />
+      <input
+        ref={spotFolderInputRef}
+        type="file"
+        multiple
+        // @ts-expect-error webkitdirectory
+        webkitdirectory=""
+        className="hidden"
+        onChange={async (e) => {
+          if (e.target.files?.length) {
+            const folder = await importFilesViaInput(e.target.files, 'spots', 'Spots_Pisadores');
+            if (folder) {
+              setForm((f) => ({
+                ...f,
+                spots: {
+                  spotFolderId: folder.id,
+                  everyNSongs: f.spots?.everyNSongs || 3,
+                  rotationMode: f.spots?.rotationMode || 'random-no-repeat',
+                  insertIntroAtStart: f.spots?.insertIntroAtStart ?? true,
+                  enabled: true,
+                },
+              }));
+            }
+            e.target.value = '';
+          }
+        }}
+      />
       {/* Header + Destination Disk Folder Configuration */}
-      <div className="rounded-xl border border-slate-800/80 bg-[#101726] p-5 space-y-4">
+      <div className="rounded-xl border border-slate-800/80 bg-[#101726] p-5 space-y-4 min-w-0">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-100">
@@ -576,7 +986,16 @@ export const SchedulerModule: React.FC = () => {
                 )}
               </div>
               <p className="text-[11px] text-slate-400">
-                Selecciona una carpeta real en tu PC (ej. <span className="font-mono text-slate-300">D:\RadioBOSS\Playlists</span>). En cada ejecución programada, la app escribirá y sobrescribirá automáticamente el archivo configurado allí.
+                {runningInElectron ? (
+                  <>
+                    App nativa Windows activa: la carpeta seleccionada (ej.{' '}
+                    <span className="font-mono text-slate-300">D:\RadioBOSS\Playlists</span>) queda guardada de forma permanente y se sobrescribe directo en disco sin pedir permisos al reiniciar.
+                  </>
+                ) : (
+                  <>
+                    Selecciona una carpeta real en tu PC (ej. <span className="font-mono text-slate-300">D:\RadioBOSS\Playlists</span>). En cada ejecución programada, la app escribirá y sobrescribirá automáticamente el archivo configurado allí.
+                  </>
+                )}
               </p>
             </div>
 
@@ -615,7 +1034,24 @@ export const SchedulerModule: React.FC = () => {
             />
             <button
               type="button"
-              onClick={() => updateSettings({ schedulerOutputWindowsPath: windowsPathDraft.trim() })}
+              onClick={async () => {
+                const trimmed = windowsPathDraft.trim();
+                await updateSettings({ schedulerOutputWindowsPath: trimmed });
+                if (trimmed) {
+                  await flushPendingDiskWrites();
+                  await runSchedulerCheckNow();
+                }
+                await refreshDirectoryStatuses();
+                await refreshAll();
+                showToast(
+                  'success',
+                  trimmed
+                    ? runningInElectron
+                      ? `Carpeta nativa Windows activada: ${trimmed}`
+                      : `Ruta de referencia guardada: ${trimmed}`
+                    : 'Ruta de referencia limpiada.'
+                );
+              }}
               className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 cursor-pointer"
             >
               Guardar ruta referencia
@@ -665,7 +1101,15 @@ export const SchedulerModule: React.FC = () => {
         <div className="rounded-lg border border-blue-500/30 bg-blue-500/10 p-3 flex items-start gap-2.5 text-xs text-blue-200">
           <Info className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
           <span>
-            Con la pestaña o app instalada abierta (incluso en segundo plano o minimizada), el motor verifica automáticamente por Web Worker, temporizador exacto y recuperación de horarios para generar y sobrescribir en la carpeta vinculada (tras reiniciar el navegador, pulsa <strong>Autorizar escritura</strong> una vez al abrir). Para 24/7 sin navegador abierto o tras un corte de luz, usa el <strong>Puente Windows 24/7 (Python + APScheduler)</strong> abajo.
+            {runningInElectron ? (
+              <>
+                En esta app de escritorio Windows, el motor trabaja 100% offline con reloj Web Worker + ahorro de suspensión desactivado y escritura directa permanente en disco en cada horario del día (solo mantenla abierta o minimizada en la barra de tareas). Para ejecución automática incluso si cierras la ventana por completo, usa el <strong>Puente Windows 24/7 (Python + APScheduler)</strong> abajo.
+              </>
+            ) : (
+              <>
+                Con la pestaña o app instalada abierta (incluso en segundo plano o minimizada), el motor verifica automáticamente por Web Worker, temporizador exacto y recuperación de horarios para generar y sobrescribir en la carpeta vinculada (tras reiniciar el navegador, pulsa <strong>Autorizar escritura</strong> una vez al abrir). Para 24/7 sin navegador abierto o tras un corte de luz, usa el <strong>Puente Windows 24/7 (Python + APScheduler)</strong> abajo.
+              </>
+            )}
           </span>
         </div>
 
@@ -793,11 +1237,11 @@ export const SchedulerModule: React.FC = () => {
         const todayDayId = new Date(nowTickMs).getDay();
 
         return (
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 min-w-0">
             <div
               className={`${
                 isVisualCollapsed ? 'xl:col-span-12' : 'xl:col-span-9'
-              } rounded-xl border border-slate-800/80 bg-[#101726] p-4 space-y-3`}
+              } rounded-xl border border-slate-800/80 bg-[#101726] p-4 space-y-3 min-w-0`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
@@ -976,7 +1420,7 @@ export const SchedulerModule: React.FC = () => {
                       return (
                         <div
                           key={day.id}
-                          className={`rounded-lg border p-2.5 min-h-[140px] flex flex-col ${
+                          className={`rounded-lg border p-2.5 min-h-[140px] min-w-0 flex flex-col ${
                             isToday
                               ? 'border-cyan-500/45 bg-[#0c1424]'
                               : 'border-slate-800 bg-[#090d16]'
@@ -1087,7 +1531,7 @@ export const SchedulerModule: React.FC = () => {
             <div
               className={`${
                 isVisualCollapsed ? 'xl:col-span-12' : 'xl:col-span-3'
-              } rounded-xl border border-slate-800/80 bg-[#101726] p-4 space-y-3`}
+              } rounded-xl border border-slate-800/80 bg-[#101726] p-4 space-y-3 min-w-0`}
             >
               <h3 className="text-xs font-semibold text-slate-300 flex items-center gap-2">
                 <Clock className="w-4 h-4 text-amber-400" />
@@ -1149,7 +1593,7 @@ export const SchedulerModule: React.FC = () => {
       })()}
 
       {/* Tasks List */}
-      <div className="rounded-xl border border-slate-800/80 bg-[#101726] divide-y divide-slate-800/70">
+      <div className="rounded-xl border border-slate-800/80 bg-[#101726] divide-y divide-slate-800/70 min-w-0">
         {schedules.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-500">
             No hay tareas programadas todavía. Pulsa <strong>Nueva programación</strong> para automatizar horarios y sobrescritura en disco.
@@ -1166,9 +1610,9 @@ export const SchedulerModule: React.FC = () => {
             return (
               <div
                 key={t.id}
-                className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs min-w-0"
               >
-                <div className="space-y-1.5 min-w-0">
+                <div className="space-y-1.5 min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
@@ -1200,25 +1644,74 @@ export const SchedulerModule: React.FC = () => {
                     </span>
                     <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-300">
                       Modo: {t.mode || 'Combinado'}
+                      {t.mode === 'Progresivo' && t.progressiveCurve
+                        ? ` (${t.progressiveCurve.preset})`
+                        : ''}
                     </span>
                     {t.noRepeatTracks !== false && (
                       <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-cyan-200">
                         No repetir temas
                       </span>
                     )}
-                    {t.noRepeatArtists !== false && (
+                    {t.noRepeatArtists !== false ? (
                       <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-cyan-200">
                         No repetir cantantes
                       </span>
+                    ) : (
+                      (t.artistSeparation ?? 0) > 0 && (
+                        <span className="rounded border border-cyan-500/25 bg-cyan-500/10 px-2 py-0.5 text-cyan-200">
+                          Sep. artista: {t.artistSeparation}
+                        </span>
+                      )
                     )}
                     {t.allowedGenres.length > 0 && (
                       <span className="rounded border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-violet-200">
                         Géneros: {t.allowedGenres.join(', ')}
                       </span>
                     )}
+                    {t.excludedGenres.length > 0 && (
+                      <span className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-rose-200">
+                        Excl. géneros: {t.excludedGenres.join(', ')}
+                      </span>
+                    )}
+                    {(t.decades?.length || 0) > 0 && (
+                      <span className="rounded border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 font-mono text-blue-200">
+                        Décadas: {t.decades!.join(', ')}
+                      </span>
+                    )}
+                    {(t.years?.length || 0) > 0 && (
+                      <span className="rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-sky-200">
+                        Años: {t.years!.join(', ')}
+                      </span>
+                    )}
+                    {(t.includedArtists?.length || 0) > 0 && (
+                      <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-cyan-200">
+                        Artistas: {t.includedArtists!.join(', ')}
+                      </span>
+                    )}
+                    {(t.excludedArtists?.length || 0) > 0 && (
+                      <span className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-rose-200">
+                        Excl. artistas: {t.excludedArtists!.join(', ')}
+                      </span>
+                    )}
                     {(t.bpmMin !== null || t.bpmMax !== null) && (
                       <span className="rounded border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 font-mono text-blue-200">
                         BPM: {t.bpmMin ?? '—'}–{t.bpmMax ?? '—'}
+                      </span>
+                    )}
+                    {(t.energyLevels?.length || 0) > 0 && (
+                      <span className="rounded border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 text-blue-200">
+                        Energía: {t.energyLevels!.join(', ')}
+                      </span>
+                    )}
+                    {t.intensities.length > 0 && (
+                      <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-200">
+                        Intensidad: {t.intensities.join(', ')}
+                      </span>
+                    )}
+                    {((t.moods && t.moods.length > 0) || t.mood) && (
+                      <span className="rounded border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-violet-200">
+                        Ambiente: {(t.moods && t.moods.length > 0 ? t.moods : [t.mood]).join(', ')}
                       </span>
                     )}
                     {t.spots?.enabled && (
@@ -1288,12 +1781,12 @@ export const SchedulerModule: React.FC = () => {
 
       {/* Scheduler Execution History */}
       {schedulerLogs.length > 0 && (
-        <div className="rounded-xl border border-slate-800/80 bg-[#101726] p-4 space-y-2">
+        <div className="rounded-xl border border-slate-800/80 bg-[#101726] p-4 space-y-2 min-w-0">
           <h3 className="text-xs font-semibold text-slate-300">Historial de ejecuciones</h3>
           <div className="divide-y divide-slate-800/60 text-xs">
             {schedulerLogs.map((log) => (
-              <div key={log.id} className="py-2 flex items-center justify-between gap-2">
-                <div className="truncate">
+              <div key={log.id} className="py-2 flex items-center justify-between gap-3 min-w-0">
+                <div className="truncate min-w-0 flex-1">
                   <span className="font-medium text-slate-200">{log.title}</span>
                   <span className="text-slate-400"> · {log.detail}</span>
                 </div>
@@ -1308,10 +1801,10 @@ export const SchedulerModule: React.FC = () => {
 
       {/* Modal Create/Edit Task */}
       {showModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleSave}
-            className="w-full max-w-2xl rounded-2xl border border-slate-800 bg-[#101726] p-6 space-y-5 text-xs my-auto max-h-[92vh] overflow-y-auto"
+            className="w-full max-w-4xl min-w-0 rounded-2xl border border-slate-800 bg-[#101726] p-4 sm:p-6 space-y-5 text-xs my-auto max-h-[92vh] overflow-y-auto overflow-x-hidden"
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <div>
@@ -1462,334 +1955,1212 @@ export const SchedulerModule: React.FC = () => {
               )}
             </div>
 
-            {/* 2. Music Selection, No Repeat & Filters */}
-            <div className="space-y-3 pt-3 border-t border-slate-800/80">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-cyan-400">
-                2. Selección de canciones, no repetición y filtros
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-400 mb-1">Grupo / origen musical</label>
-                  <select
-                    value={form.sourceScope === 'folder' ? form.sourceFolderId || '' : '__all__'}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val === '__all__') {
-                        setForm((f) => ({ ...f, sourceScope: 'all', sourceFolderId: '' }));
-                      } else {
-                        setForm((f) => ({ ...f, sourceScope: 'folder', sourceFolderId: val }));
-                      }
-                    }}
-                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-3 py-2 text-slate-100"
-                  >
-                    <option value="__all__">Toda la biblioteca ({musicTracks.length} temas)</option>
-                    {musicFolders.map((mf) => (
-                      <option key={mf.id} value={mf.id}>
-                        Carpeta: {mf.name} ({mf.trackCount} temas)
-                      </option>
-                    ))}
-                  </select>
+            {/* 2. Music Selection, Smart Templates, Curve, Filters & Anti-Repeat */}
+            <div className="space-y-4 pt-3 border-t border-slate-800/80 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-cyan-400">
+                  2. Reglas de generación inteligente (idénticas al Generador)
                 </div>
-
-                <div>
-                  <label className="block text-slate-400 mb-1">Modo de mezcla</label>
-                  <select
-                    value={form.mode || 'Combinado'}
-                    onChange={(e) =>
-                      setForm((f) => ({ ...f, mode: e.target.value as GenerationMode }))
-                    }
-                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-3 py-2 text-slate-100"
-                  >
-                    {GENERATION_MODES.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-md border border-slate-800 bg-[#090d16] px-2.5 py-1 text-[11px] text-slate-300">
+                    Pistas elegibles ahora:{' '}
+                    <strong
+                      className={`font-mono ${
+                        modalEligibleStats.eligibleCount > 0
+                          ? 'text-emerald-300'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      {modalEligibleStats.eligibleCount}
+                    </strong>{' '}
+                    <span className="text-slate-500 font-mono">
+                      de {scopedFormTracks.length}
+                    </span>
+                  </span>
+                  {hasActiveModalFilters && (
+                    <button
+                      type="button"
+                      onClick={resetFormMusicFilters}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Limpiar filtros
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {/* Target Type */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-slate-400 mb-1">Objetivo</label>
-                  <select
-                    value={form.targetType}
-                    onChange={(e) =>
+              {/* Library Smart Templates + Saved Custom Profiles */}
+              {(scopedTemplates.length > 0 || generatorProfiles.length > 0) && (
+                <div className="rounded-xl border border-slate-800 bg-[#090d16] p-3 space-y-2.5">
+                  {scopedTemplates.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-200">
+                          Plantillas desde tu biblioteca ({scopedTemplates.length})
+                        </span>
+                        <span className="text-[10px] text-slate-400">
+                          Clic para aplicar mezcla automática basada en tu música real
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-1.5 max-h-40 overflow-y-auto pr-0.5">
+                        {scopedTemplates.map((tpl) => {
+                          const active = form.templateId === tpl.id;
+                          return (
+                            <button
+                              key={tpl.id}
+                              type="button"
+                              onClick={() => applyTemplateToForm(tpl.id)}
+                              className={`rounded-lg border p-2 text-left transition-colors cursor-pointer flex flex-col justify-between gap-1 ${
+                                active
+                                  ? 'border-cyan-500 bg-cyan-500/15 text-slate-100'
+                                  : 'border-slate-800 bg-[#101726] text-slate-300 hover:border-slate-700'
+                              }`}
+                            >
+                              <div>
+                                <div className="flex items-start justify-between gap-1">
+                                  <span className="text-[11px] font-semibold truncate">
+                                    {tpl.name}
+                                  </span>
+                                  <span className="font-mono text-[10px] text-emerald-300 shrink-0">
+                                    {tpl.matchingCount ?? 0}
+                                  </span>
+                                </div>
+                                <p className="text-[10px] text-slate-400 line-clamp-2 mt-0.5">
+                                  {tpl.description}
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {generatorProfiles.length > 0 && (
+                    <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-slate-400">Perfiles guardados:</span>
+                      {generatorProfiles.map((prof) => (
+                        <button
+                          key={prof.id}
+                          type="button"
+                          onClick={() => applyProfileToForm(prof)}
+                          className="rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-1 text-[11px] text-violet-200 hover:bg-violet-500/20 cursor-pointer"
+                        >
+                          {prof.name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Source Scope + Quick Random Mix + Inline Folder Import */}
+              <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#090d16] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-200">
+                    Origen de mezcla (Biblioteca o Carpeta específica)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
                       setForm((f) => ({
                         ...f,
-                        targetType: e.target.value as 'duration' | 'count' | 'both',
+                        mode: f.mode === 'Aleatorio' ? 'Progresivo' : 'Aleatorio',
                       }))
                     }
-                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-2 text-slate-100"
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                      form.mode === 'Aleatorio'
+                        ? 'border-cyan-500 bg-cyan-500/20 text-cyan-200'
+                        : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white'
+                    }`}
                   >
-                    <option value="duration">Por tiempo (min)</option>
-                    <option value="count">Por cantidad de temas</option>
-                    <option value="both">Ambos</option>
-                  </select>
+                    <Shuffle className="w-3 h-3" />
+                    Mezcla aleatoria {form.mode === 'Aleatorio' ? 'activa' : ''}
+                  </button>
                 </div>
 
-                {(form.targetType === 'duration' || form.targetType === 'both') && (
-                  <div>
-                    <label className="block text-slate-400 mb-1">Duración (min)</label>
-                    <input
-                      type="number"
-                      min={5}
-                      max={720}
-                      value={form.targetDurationMin}
-                      onChange={(e) =>
-                        setForm((f) => ({
-                          ...f,
-                          targetDurationMin: Math.max(5, Number(e.target.value) || 60),
-                        }))
-                      }
-                      className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-2 font-mono text-slate-100"
-                    />
-                  </div>
-                )}
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-[#101726] border border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setForm((f) => ({ ...f, sourceScope: 'all', sourceFolderId: '' }))
+                    }
+                    className={`py-1.5 px-2 rounded text-[11px] font-medium cursor-pointer ${
+                      (form.sourceScope || 'all') === 'all'
+                        ? 'bg-cyan-500 text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Toda la biblioteca ({musicTracks.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setForm((f) => ({
+                        ...f,
+                        sourceScope: 'folder',
+                        sourceFolderId: f.sourceFolderId || musicFolders[0]?.id || '',
+                      }))
+                    }
+                    className={`py-1.5 px-2 rounded text-[11px] font-medium cursor-pointer ${
+                      form.sourceScope === 'folder'
+                        ? 'bg-cyan-500 text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Carpeta específica
+                  </button>
+                </div>
 
-                {(form.targetType === 'count' || form.targetType === 'both') && (
-                  <div>
-                    <label className="block text-slate-400 mb-1">Cantidad de temas</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={500}
-                      value={form.targetCount}
+                {form.sourceScope === 'folder' && (
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <select
+                      value={form.sourceFolderId || ''}
                       onChange={(e) =>
-                        setForm((f) => ({
-                          ...f,
-                          targetCount: Math.max(1, Number(e.target.value) || 18),
-                        }))
+                        setForm((f) => ({ ...f, sourceFolderId: e.target.value }))
                       }
-                      className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-2 font-mono text-slate-100"
-                    />
+                      className="flex-1 rounded-lg border border-slate-800 bg-[#101726] px-3 py-2 text-slate-100"
+                    >
+                      <option value="">Elegir carpeta de música...</option>
+                      {musicFolders.map((mf) => (
+                        <option key={mf.id} value={mf.id}>
+                          {mf.name} ({mf.trackCount} temas)
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (supportsFileSystemAccess()) {
+                          const folder = await importFolderViaPicker('music', null, () =>
+                            musicFolderInputRef.current?.click()
+                          );
+                          if (folder) {
+                            setForm((f) => ({
+                              ...f,
+                              sourceScope: 'folder',
+                              sourceFolderId: folder.id,
+                            }));
+                          }
+                        } else {
+                          musicFolderInputRef.current?.click();
+                        }
+                      }}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 font-medium text-cyan-200 hover:bg-cyan-500/20 shrink-0 cursor-pointer"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5" />
+                      Importar carpeta
+                    </button>
                   </div>
                 )}
               </div>
 
-              {/* Non-repetition checkboxes */}
-              <div className="rounded-lg border border-slate-800 bg-[#090d16] p-3 space-y-2">
-                <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+              {/* Target Type + Quick Presets + Generation Mode */}
+              <div className="space-y-3 rounded-xl border border-slate-800 bg-[#090d16] p-3">
+                <div>
+                  <label className="block text-slate-400 mb-1.5">
+                    Límite de la lista (temas, minutos o megabytes)
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 rounded-lg bg-[#101726] border border-slate-800">
+                    {[
+                      { id: 'count' as const, label: 'Cantidad' },
+                      { id: 'duration' as const, label: 'Minutos' },
+                      { id: 'sizeMb' as const, label: 'Tamaño (MB)' },
+                      { id: 'both' as const, label: 'Temas + Min' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setForm((f) => ({ ...f, targetType: opt.id }))}
+                        className={`py-1.5 px-2 rounded text-[11px] font-medium cursor-pointer ${
+                          form.targetType === opt.id
+                            ? 'bg-emerald-500 text-slate-950 font-semibold'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {(form.targetType === 'duration' || form.targetType === 'both') && (
+                    <div className="space-y-1.5">
+                      <label className="block text-slate-400">Duración específica (min)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={720}
+                        value={form.targetDurationMin}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            targetDurationMin: Math.max(1, Number(e.target.value) || 60),
+                          }))
+                        }
+                        className="w-full rounded-lg border border-slate-800 bg-[#101726] px-3 py-2 font-mono text-slate-100"
+                      />
+                      <div className="flex flex-wrap gap-1">
+                        {[30, 60, 90, 120, 180].map((min) => (
+                          <button
+                            key={min}
+                            type="button"
+                            onClick={() => setForm((f) => ({ ...f, targetDurationMin: min }))}
+                            className={`px-2 py-0.5 rounded font-mono text-[10px] cursor-pointer ${
+                              form.targetDurationMin === min
+                                ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-500/40'
+                                : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {min}m
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {(form.targetType === 'count' || form.targetType === 'both') && (
+                    <div className="space-y-1.5">
+                      <label className="block text-slate-400">Cantidad de temas</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={500}
+                        value={form.targetCount}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            targetCount: Math.max(1, Number(e.target.value) || 15),
+                          }))
+                        }
+                        className="w-full rounded-lg border border-slate-800 bg-[#101726] px-3 py-2 font-mono text-slate-100"
+                      />
+                      <div className="flex flex-wrap gap-1">
+                        {[10, 15, 20, 30, 50].map((cnt) => (
+                          <button
+                            key={cnt}
+                            type="button"
+                            onClick={() => setForm((f) => ({ ...f, targetCount: cnt }))}
+                            className={`px-2 py-0.5 rounded font-mono text-[10px] cursor-pointer ${
+                              form.targetCount === cnt
+                                ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-500/40'
+                                : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {cnt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {form.targetType === 'sizeMb' && (
+                    <div className="space-y-1.5">
+                      <label className="block text-slate-400">Tamaño límite (MB)</label>
+                      <input
+                        type="number"
+                        min={10}
+                        max={16384}
+                        value={form.targetSizeMb ?? 250}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            targetSizeMb: Math.max(10, Number(e.target.value) || 250),
+                          }))
+                        }
+                        className="w-full rounded-lg border border-slate-800 bg-[#101726] px-3 py-2 font-mono text-slate-100"
+                      />
+                      <div className="flex flex-wrap gap-1">
+                        {[100, 250, 500, 700, 1024].map((mb) => (
+                          <button
+                            key={mb}
+                            type="button"
+                            onClick={() => setForm((f) => ({ ...f, targetSizeMb: mb }))}
+                            className={`px-2 py-0.5 rounded font-mono text-[10px] cursor-pointer ${
+                              (form.targetSizeMb ?? 250) === mb
+                                ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-500/40'
+                                : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {mb}MB
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className={form.targetType === 'both' ? 'sm:col-span-2' : ''}>
+                    <label className="block text-slate-400 mb-1.5">Orden / Modo de mezcla</label>
+                    <select
+                      value={form.mode || 'Combinado'}
+                      onChange={(e) =>
+                        setForm((f) => ({ ...f, mode: e.target.value as GenerationMode }))
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#101726] px-3 py-2 text-slate-100"
+                    >
+                      {GENERATION_MODES.map((m) => (
+                        <option key={m} value={m}>
+                          {m === 'Aleatorio' ? 'Aleatorio (mezcla aleatoria pura)' : m}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Ambiente / Curva de Energía */}
+                <div className="space-y-3 pt-2 border-t border-slate-800/80">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-cyan-300">
+                      Ambiente / Curva de energía (4 tramos)
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const resolved = resolveEffectiveCurve(
+                            { preset: 'Automática', segments: [50, 50, 50, 50] },
+                            settings.autoCurveSchedule
+                          );
+                          setForm((f) => ({
+                            ...f,
+                            progressiveCurve: {
+                              preset: 'Automática',
+                              segments: resolved.segments,
+                            },
+                          }));
+                        }}
+                        className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                          (form.progressiveCurve?.preset || 'Automática') === 'Automática'
+                            ? 'bg-emerald-500 text-slate-950'
+                            : 'bg-slate-800 text-emerald-300 hover:bg-slate-700'
+                        }`}
+                      >
+                        Automática (hora)
+                      </button>
+                      {(Object.keys(CURVE_PRESETS) as Array<FixedCurvePreset>).map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() =>
+                            setForm((f) => ({
+                              ...f,
+                              progressiveCurve: {
+                                preset,
+                                segments: [...CURVE_PRESETS[preset]] as [
+                                  number,
+                                  number,
+                                  number,
+                                  number
+                                ],
+                              },
+                            }))
+                          }
+                          className={`px-2 py-1 rounded text-[11px] font-medium cursor-pointer ${
+                            form.progressiveCurve?.preset === preset
+                              ? 'bg-cyan-500 text-slate-950'
+                              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                          }`}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <ProgressiveCurveCanvas
+                    segments={
+                      resolveEffectiveCurve(form.progressiveCurve, settings.autoCurveSchedule)
+                        .segments
+                    }
+                  />
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                    {[
+                      'Inicio (0-20%)',
+                      'Desarr. (20-50%)',
+                      'Pico (50-85%)',
+                      'Cierre (85-100%)',
+                    ].map((label, idx) => {
+                      const segs = resolveEffectiveCurve(
+                        form.progressiveCurve,
+                        settings.autoCurveSchedule
+                      ).segments;
+                      return (
+                        <div key={label}>
+                          <div className="flex justify-between text-slate-400 mb-0.5">
+                            <span>{label}</span>
+                            <span className="font-mono text-cyan-300">{segs[idx]}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={5}
+                            max={100}
+                            value={segs[idx]}
+                            onChange={(e) => {
+                              const val = Number(e.target.value);
+                              setForm((f) => {
+                                const nextSegs = [...segs] as [
+                                  number,
+                                  number,
+                                  number,
+                                  number
+                                ];
+                                nextSegs[idx] = val;
+                                return {
+                                  ...f,
+                                  progressiveCurve: {
+                                    preset: 'Personalizada',
+                                    segments: nextSegs,
+                                  },
+                                };
+                              });
+                            }}
+                            className="w-full accent-cyan-500"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Voces e Intérpretes & Inteligencia */}
+                <div className="space-y-3 pt-2 border-t border-slate-800/80 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-200">
+                      Voces e intérpretes (0 = excluye · 5 = prioridad)
+                    </span>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-cyan-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={(form.voiceWeights || DEFAULT_VOICE_WEIGHTS).alternateVoices}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            voiceWeights: {
+                              ...(f.voiceWeights || DEFAULT_VOICE_WEIGHTS),
+                              alternateVoices: e.target.checked,
+                            },
+                          }))
+                        }
+                        className="accent-cyan-500"
+                      />
+                      Alternar voces (♀ / ♂ / 👥)
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {[
+                      { key: 'female' as const, label: '♀ Femenina', tint: 'text-pink-300' },
+                      { key: 'male' as const, label: '♂ Masculina', tint: 'text-sky-300' },
+                      { key: 'group' as const, label: '👥 Grupos', tint: 'text-emerald-300' },
+                    ].map((v) => {
+                      const vw = form.voiceWeights || DEFAULT_VOICE_WEIGHTS;
+                      const val = vw[v.key];
+                      return (
+                        <div
+                          key={v.key}
+                          className="rounded-lg border border-slate-800 bg-[#101726] p-2 space-y-1"
+                        >
+                          <div className="flex justify-between">
+                            <span className={`font-medium text-[11px] ${v.tint}`}>{v.label}</span>
+                            <span className="font-mono text-[11px] text-slate-300">{val}</span>
+                          </div>
+                          <div className="flex gap-0.5">
+                            {[0, 1, 2, 3, 4, 5].map((n) => (
+                              <button
+                                key={n}
+                                type="button"
+                                onClick={() =>
+                                  setForm((f) => ({
+                                    ...f,
+                                    voiceWeights: {
+                                      ...(f.voiceWeights || DEFAULT_VOICE_WEIGHTS),
+                                      [v.key]: n,
+                                    },
+                                  }))
+                                }
+                                className={`flex-1 py-0.5 rounded text-[10px] font-mono cursor-pointer ${
+                                  val === n
+                                    ? n === 0
+                                      ? 'bg-rose-500 text-white font-semibold'
+                                      : 'bg-cyan-500 text-slate-950 font-semibold'
+                                    : 'bg-slate-800 text-slate-400'
+                                }`}
+                              >
+                                {n}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-[11px] pt-1">
+                    {[
+                      { key: 'genreVariety' as const, label: 'Variedad de géneros' },
+                      { key: 'smoothTransitions' as const, label: 'Transiciones suaves' },
+                      { key: 'styleContrast' as const, label: 'Contraste de estilos' },
+                      { key: 'surpriseFactor' as const, label: 'Azar / sorpresa' },
+                    ].map((ctrl) => {
+                      const intel = form.intelligence || DEFAULT_INTELLIGENCE_CONFIG;
+                      return (
+                        <div key={ctrl.key}>
+                          <div className="flex justify-between text-slate-300 mb-0.5">
+                            <span>{ctrl.label}</span>
+                            <span className="font-mono text-violet-300">{intel[ctrl.key]}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={intel[ctrl.key]}
+                            onChange={(e) =>
+                              setForm((f) => ({
+                                ...f,
+                                intelligence: {
+                                  ...(f.intelligence || DEFAULT_INTELLIGENCE_CONFIG),
+                                  [ctrl.key]: Number(e.target.value),
+                                },
+                              }))
+                            }
+                            className="w-full accent-violet-500"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Combined Musical Filters (BPM, Genres, Decades, Years, Artists, Energy, Intensity, Moods) */}
+              <div className="space-y-3 rounded-xl border border-slate-800 bg-[#090d16] p-3">
+                {/* BPM Bands + Min/Max */}
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
+                    <label className="text-slate-400">Velocidad (BPM detectados)</label>
+                    {scopedFacets.bpmStats && (
+                      <span className="font-mono text-[11px] text-slate-400">
+                        {scopedFacets.bpmStats.min}–{scopedFacets.bpmStats.max} BPM · prom.{' '}
+                        {scopedFacets.bpmStats.avg}
+                      </span>
+                    )}
+                  </div>
+
+                  {scopedFacets.bpmRanges.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 mb-2">
+                      {scopedFacets.bpmRanges.map((band) => {
+                        const active = form.bpmMin === band.min && form.bpmMax === band.max;
+                        return (
+                          <button
+                            key={band.id}
+                            type="button"
+                            onClick={() =>
+                              setForm((f) => ({
+                                ...f,
+                                bpmMin: active ? null : band.min,
+                                bpmMax: active ? null : band.max,
+                              }))
+                            }
+                            className={`px-2 py-1 rounded text-[11px] font-mono border cursor-pointer ${
+                              active
+                                ? 'border-cyan-500 bg-cyan-500/15 text-cyan-200'
+                                : 'border-slate-800 bg-[#101726] text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {band.label} ({band.count})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-slate-400 mb-1">BPM mínimo</label>
+                      <input
+                        type="number"
+                        placeholder={
+                          scopedFacets.bpmStats ? `Ej. ${scopedFacets.bpmStats.min}` : 'Sin BPM'
+                        }
+                        value={form.bpmMin ?? ''}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            bpmMin: e.target.value ? Number(e.target.value) : null,
+                          }))
+                        }
+                        className="w-full rounded-lg border border-slate-800 bg-[#101726] px-3 py-1.5 font-mono text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">BPM máximo</label>
+                      <input
+                        type="number"
+                        placeholder={
+                          scopedFacets.bpmStats ? `Ej. ${scopedFacets.bpmStats.max}` : 'Sin BPM'
+                        }
+                        value={form.bpmMax ?? ''}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            bpmMax: e.target.value ? Number(e.target.value) : null,
+                          }))
+                        }
+                        className="w-full rounded-lg border border-slate-800 bg-[#101726] px-3 py-1.5 font-mono text-slate-100"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Genres (Chips + Excluded Chips + Comma Inputs) */}
+                {scopedFacets.genres.length > 0 && (
+                  <div>
+                    <label className="block text-slate-400 mb-1">
+                      Géneros en biblioteca ({scopedFacets.genres.length}) — permitir (vacío = todos)
+                    </label>
+                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                      {scopedFacets.genres.map((g) => {
+                        const active = form.allowedGenres.includes(g.value);
+                        return (
+                          <button
+                            key={g.value}
+                            type="button"
+                            onClick={() =>
+                              setForm((f) => ({
+                                ...f,
+                                allowedGenres: toggleSelection(f.allowedGenres, g.value),
+                              }))
+                            }
+                            className={`px-2 py-1 rounded border text-[11px] cursor-pointer ${
+                              active
+                                ? 'border-cyan-500 bg-cyan-500/15 text-cyan-200'
+                                : 'border-slate-800 bg-[#101726] text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {g.value}{' '}
+                            <span className="font-mono text-slate-500">({g.count})</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {scopedFacets.genres.length > 0 && (
+                  <div>
+                    <label className="block text-slate-400 mb-1">Géneros excluidos</label>
+                    <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
+                      {scopedFacets.genres.map((g) => {
+                        const active = form.excludedGenres.includes(g.value);
+                        return (
+                          <button
+                            key={g.value}
+                            type="button"
+                            onClick={() =>
+                              setForm((f) => ({
+                                ...f,
+                                excludedGenres: toggleSelection(f.excludedGenres, g.value),
+                              }))
+                            }
+                            className={`px-2 py-1 rounded text-[11px] border cursor-pointer ${
+                              active
+                                ? 'border-rose-500 bg-rose-500/15 text-rose-200'
+                                : 'border-slate-800 bg-[#101726] text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {g.value}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Géneros permitidos (coma)</label>
+                    <input
+                      type="text"
+                      placeholder="Pop, Rock"
+                      value={form.allowedGenres.join(', ')}
+                      onChange={(e) =>
+                        setForm((f) => ({
+                          ...f,
+                          allowedGenres: e.target.value
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        }))
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#101726] px-3 py-1.5 text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Géneros excluidos (coma)</label>
+                    <input
+                      type="text"
+                      placeholder="Infantil"
+                      value={form.excludedGenres.join(', ')}
+                      onChange={(e) =>
+                        setForm((f) => ({
+                          ...f,
+                          excludedGenres: e.target.value
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        }))
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#101726] px-3 py-1.5 text-slate-100"
+                    />
+                  </div>
+                </div>
+
+                {/* Decades */}
+                {scopedFacets.decades.length > 0 && (
+                  <div>
+                    <label className="block text-slate-400 mb-1">
+                      Décadas detectadas ({scopedFacets.decades.length})
+                    </label>
+                    <div className="flex flex-wrap gap-1.5">
+                      {scopedFacets.decades.map((d) => {
+                        const active = (form.decades || []).includes(d.value);
+                        return (
+                          <button
+                            key={d.value}
+                            type="button"
+                            onClick={() =>
+                              setForm((f) => ({
+                                ...f,
+                                decades: toggleSelection(f.decades || [], d.value),
+                              }))
+                            }
+                            className={`px-2 py-1 rounded text-[11px] font-mono border cursor-pointer ${
+                              active
+                                ? 'border-blue-500 bg-blue-500/15 text-blue-200'
+                                : 'border-slate-800 bg-[#101726] text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {d.value} ({d.count})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Years */}
+                {scopedFacets.years.length > 0 && (
+                  <div>
+                    <label className="block text-slate-400 mb-1">
+                      Años detectados ({scopedFacets.years.length})
+                    </label>
+                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                      {scopedFacets.years.map((y) => {
+                        const selectedYears = form.years || [];
+                        const active = selectedYears.includes(y.value);
+                        return (
+                          <button
+                            key={y.value}
+                            type="button"
+                            onClick={() =>
+                              setForm((f) => ({
+                                ...f,
+                                years: toggleSelection(f.years || [], y.value),
+                              }))
+                            }
+                            className={`px-2 py-1 rounded text-[11px] font-mono border cursor-pointer ${
+                              active
+                                ? 'border-sky-500 bg-sky-500/15 text-sky-200'
+                                : 'border-slate-800 bg-[#101726] text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {y.value} ({y.count})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Artists (Top catalog chips + comma inputs) */}
+                <div className="space-y-2">
+                  {scopedFacets.artists.length > 0 && (
+                    <div>
+                      <label className="block text-slate-400 mb-1">
+                        Artistas principales en tu catálogo (clic para incluir)
+                      </label>
+                      <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                        {scopedFacets.artists.slice(0, 20).map((a) => {
+                          const included = form.includedArtists || [];
+                          const active = included.some(
+                            (x) => normalizeText(x) === normalizeText(a.value)
+                          );
+                          return (
+                            <button
+                              key={a.value}
+                              type="button"
+                              onClick={() =>
+                                setForm((f) => {
+                                  const curr = f.includedArtists || [];
+                                  return {
+                                    ...f,
+                                    includedArtists: active
+                                      ? curr.filter(
+                                          (x) => normalizeText(x) !== normalizeText(a.value)
+                                        )
+                                      : [...curr, a.value],
+                                  };
+                                })
+                              }
+                              className={`px-2 py-1 rounded text-[11px] border cursor-pointer ${
+                                active
+                                  ? 'border-cyan-500 bg-cyan-500/15 text-cyan-200'
+                                  : 'border-slate-800 bg-[#101726] text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {a.value}{' '}
+                              <span className="font-mono text-slate-500">({a.count})</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-slate-400 mb-1">
+                        Artistas incluidos (coma)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder={
+                          scopedFacets.artists[0]
+                            ? `Ej. ${scopedFacets.artists
+                                .slice(0, 2)
+                                .map((a) => a.value)
+                                .join(', ')}`
+                            : 'Separados por coma'
+                        }
+                        value={(form.includedArtists || []).join(', ')}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            includedArtists: e.target.value
+                              .split(',')
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          }))
+                        }
+                        className="w-full rounded-lg border border-slate-800 bg-[#101726] px-3 py-1.5 text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">
+                        Artistas excluidos (coma)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Separados por coma"
+                        value={(form.excludedArtists || []).join(', ')}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            excludedArtists: e.target.value
+                              .split(',')
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          }))
+                        }
+                        className="w-full rounded-lg border border-slate-800 bg-[#101726] px-3 py-1.5 text-slate-100"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Energy Levels */}
+                <div>
+                  <label className="block text-slate-400 mb-1">Energía musical</label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {ENERGY_LEVELS.map((lvl: EnergyLevel) => {
+                      const active = (form.energyLevels || []).includes(lvl);
+                      const count =
+                        scopedFacets.energyLevels.find((e) => e.value === lvl)?.count ?? 0;
+                      return (
+                        <button
+                          key={lvl}
+                          type="button"
+                          onClick={() =>
+                            setForm((f) => ({
+                              ...f,
+                              energyLevels: toggleSelection(f.energyLevels || [], lvl),
+                            }))
+                          }
+                          className={`px-2 py-1 rounded text-[11px] border cursor-pointer ${
+                            active
+                              ? 'border-blue-500 bg-blue-500/15 text-blue-200'
+                              : 'border-slate-800 bg-[#101726] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {lvl}
+                          {count > 0 && (
+                            <span className="font-mono text-slate-500"> ({count})</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Intensities */}
+                <div>
+                  <label className="block text-slate-400 mb-1">Intensidad</label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {INTENSITY_LEVELS.map((lvl: IntensityLevel) => {
+                      const active = form.intensities.includes(lvl);
+                      const count =
+                        scopedFacets.intensities.find((i) => i.value === lvl)?.count ?? 0;
+                      return (
+                        <button
+                          key={lvl}
+                          type="button"
+                          onClick={() =>
+                            setForm((f) => ({
+                              ...f,
+                              intensities: toggleSelection(f.intensities, lvl),
+                            }))
+                          }
+                          className={`px-2 py-1 rounded text-[11px] border cursor-pointer ${
+                            active
+                              ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200'
+                              : 'border-slate-800 bg-[#101726] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {lvl}
+                          {count > 0 && (
+                            <span className="font-mono text-slate-500"> ({count})</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Multi-select Moods */}
+                <div>
+                  <label className="block text-slate-400 mb-1">
+                    Ambiente musical (puedes elegir varios)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {combinedMoodOptions.map((m) => {
+                      const currentMoods =
+                        form.moods && form.moods.length > 0
+                          ? form.moods
+                          : form.mood && form.mood !== 'Todos'
+                          ? [form.mood]
+                          : [];
+                      const active = currentMoods.some(
+                        (x) => normalizeText(x) === normalizeText(m.value)
+                      );
+                      return (
+                        <button
+                          key={m.value}
+                          type="button"
+                          onClick={() =>
+                            setForm((f) => {
+                              const prevMoods =
+                                f.moods && f.moods.length > 0
+                                  ? f.moods
+                                  : f.mood && f.mood !== 'Todos'
+                                  ? [f.mood]
+                                  : [];
+                              const nextMoods = active
+                                ? prevMoods.filter(
+                                    (x) => normalizeText(x) !== normalizeText(m.value)
+                                  )
+                                : [...prevMoods, m.value];
+                              return {
+                                ...f,
+                                moods: nextMoods,
+                                mood: nextMoods[0] || '',
+                              };
+                            })
+                          }
+                          className={`px-2 py-1 rounded text-[11px] border cursor-pointer ${
+                            active
+                              ? 'border-violet-500 bg-violet-500/20 text-violet-200'
+                              : 'border-slate-800 bg-[#101726] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {m.value}
+                          {m.count > 0 && (
+                            <span className="font-mono text-slate-500"> ({m.count})</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Anti-Repetition & Artist Separation Rules */}
+              <div className="rounded-xl border border-slate-800 bg-[#090d16] p-3 space-y-2.5">
+                <div className="font-semibold text-slate-200">
+                  Reglas de no repetición (temas y cantantes)
+                </div>
+
+                <label className="flex items-start gap-2 text-slate-200 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={form.noRepeatTracks !== false}
                     onChange={(e) =>
                       setForm((f) => ({ ...f, noRepeatTracks: e.target.checked }))
                     }
-                    className="accent-cyan-500"
+                    className="accent-cyan-500 mt-0.5"
                   />
-                  <span>No repetir temas ni copias duplicadas dentro de la misma playlist</span>
+                  <span>
+                    <strong className="font-medium">No repetir temas</strong>
+                    <span className="block text-[11px] text-slate-400">
+                      Garantiza que no se repita la misma canción ni copias duplicadas dentro de la lista.
+                    </span>
+                  </span>
                 </label>
-                <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+
+                <label className="flex items-start gap-2 text-slate-200 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={form.noRepeatArtists !== false}
                     onChange={(e) =>
                       setForm((f) => ({ ...f, noRepeatArtists: e.target.checked }))
                     }
-                    className="accent-cyan-500"
+                    className="accent-cyan-500 mt-0.5"
                   />
-                  <span>No repetir cantantes / artistas dentro de la misma playlist</span>
+                  <span>
+                    <strong className="font-medium">No repetir cantantes / artistas</strong>
+                    <span className="block text-[11px] text-slate-400">
+                      Incluye como máximo 1 canción por cantante en toda la playlist generada.
+                    </span>
+                  </span>
                 </label>
-                <div className="flex flex-wrap items-center gap-3 pt-1">
-                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={form.respectAntiRepeat ?? true}
-                      onChange={(e) =>
-                        setForm((f) => ({ ...f, respectAntiRepeat: e.target.checked }))
-                      }
-                      className="accent-cyan-500"
-                    />
-                    <span>Evitar temas usados en horas recientes:</span>
-                  </label>
+
+                <label className="flex items-start gap-2 text-slate-300 cursor-pointer">
                   <input
-                    type="number"
-                    min={0}
-                    max={720}
-                    disabled={!(form.respectAntiRepeat ?? true)}
-                    value={form.antiRepeatHours ?? settings.antiRepeatHours}
+                    type="checkbox"
+                    checked={form.respectAntiRepeat ?? true}
                     onChange={(e) =>
-                      setForm((f) => ({
-                        ...f,
-                        antiRepeatHours: Math.max(0, Number(e.target.value) || 0),
-                      }))
+                      setForm((f) => ({ ...f, respectAntiRepeat: e.target.checked }))
                     }
-                    className="w-20 rounded border border-slate-800 bg-[#101726] px-2 py-1 font-mono text-slate-100 disabled:opacity-45"
+                    className="accent-cyan-500 mt-0.5"
                   />
-                  <span className="text-slate-400">horas</span>
+                  <span>
+                    Excluir temas usados en playlists anteriores (ventana temporal)
+                  </span>
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <label className="block text-slate-400 mb-1">
+                      Separación si repite cantante
+                    </label>
+                    <select
+                      disabled={form.noRepeatArtists !== false}
+                      value={form.artistSeparation ?? settings.artistSeparation}
+                      onChange={(e) =>
+                        setForm((f) => ({ ...f, artistSeparation: Number(e.target.value) }))
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#101726] px-2.5 py-1.5 text-slate-100 disabled:opacity-45"
+                    >
+                      <option value={0}>Sin restricción</option>
+                      <option value={1}>No consecutivos (1)</option>
+                      <option value={2}>Mínimo 2 pistas</option>
+                      <option value={3}>Mínimo 3 pistas</option>
+                      <option value={5}>Mínimo 5 pistas</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">
+                      Separación mismo álbum
+                    </label>
+                    <select
+                      value={form.albumSeparation ?? 1}
+                      onChange={(e) =>
+                        setForm((f) => ({ ...f, albumSeparation: Number(e.target.value) }))
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#101726] px-2.5 py-1.5 text-slate-100"
+                    >
+                      <option value={0}>Sin restricción</option>
+                      <option value={1}>No consecutivos (1)</option>
+                      <option value={2}>Mínimo 2 pistas</option>
+                      <option value={3}>Mínimo 3 pistas</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">
+                      Ventana historial (horas)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={720}
+                      disabled={!(form.respectAntiRepeat ?? true)}
+                      value={form.antiRepeatHours ?? settings.antiRepeatHours}
+                      onChange={(e) =>
+                        setForm((f) => ({
+                          ...f,
+                          antiRepeatHours: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#101726] px-2.5 py-1.5 font-mono text-slate-100 disabled:opacity-45"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">
+                      Duración máx. por tema (min)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={120}
+                      placeholder="Sin límite"
+                      value={
+                        form.maxTrackDurationSec && form.maxTrackDurationSec > 0
+                          ? Math.round(form.maxTrackDurationSec / 60)
+                          : ''
+                      }
+                      onChange={(e) => {
+                        const mins = Number(e.target.value);
+                        setForm((f) => ({
+                          ...f,
+                          maxTrackDurationSec:
+                            e.target.value && mins > 0 ? Math.round(mins * 60) : null,
+                        }));
+                      }}
+                      className="w-full rounded-lg border border-slate-800 bg-[#101726] px-2.5 py-1.5 font-mono text-slate-100"
+                    />
+                  </div>
                 </div>
-                <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-0.5">
+
+                <label className="flex items-start gap-2 text-slate-300 cursor-pointer pt-0.5">
                   <input
                     type="checkbox"
                     checked={form.fallbackToOldestOnExhaust !== false}
                     onChange={(e) =>
                       setForm((f) => ({ ...f, fallbackToOldestOnExhaust: e.target.checked }))
                     }
-                    className="accent-cyan-500"
+                    className="accent-cyan-500 mt-0.5"
                   />
                   <span>
                     Si todas las canciones se usaron en esas horas, completar con las más antiguas para nunca fallar la tanda
                   </span>
                 </label>
               </div>
-
-              {/* Genre chips from real library */}
-              {libraryFacets.genres.length > 0 && (
-                <div>
-                  <label className="block text-slate-400 mb-1">
-                    Géneros reales detectados en tu biblioteca (clic para seleccionar)
-                  </label>
-                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
-                    {libraryFacets.genres.slice(0, 18).map((g) => {
-                      const active = form.allowedGenres.includes(g.value);
-                      return (
-                        <button
-                          key={g.value}
-                          type="button"
-                          onClick={() =>
-                            setForm((f) => ({
-                              ...f,
-                              allowedGenres: active
-                                ? f.allowedGenres.filter((x) => x !== g.value)
-                                : [...f.allowedGenres, g.value],
-                            }))
-                          }
-                          className={`px-2 py-0.5 rounded border text-[11px] cursor-pointer ${
-                            active
-                              ? 'border-cyan-500 bg-cyan-500/20 text-cyan-200'
-                              : 'border-slate-800 bg-[#090d16] text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          {g.value} ({g.count})
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-400 mb-1">Géneros permitidos (coma)</label>
-                  <input
-                    type="text"
-                    placeholder="Pop, Rock"
-                    value={form.allowedGenres.join(', ')}
-                    onChange={(e) =>
-                      setForm((f) => ({
-                        ...f,
-                        allowedGenres: e.target.value
-                          .split(',')
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      }))
-                    }
-                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-3 py-2 text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Géneros excluidos (coma)</label>
-                  <input
-                    type="text"
-                    placeholder="Infantil"
-                    value={form.excludedGenres.join(', ')}
-                    onChange={(e) =>
-                      setForm((f) => ({
-                        ...f,
-                        excludedGenres: e.target.value
-                          .split(',')
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      }))
-                    }
-                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-3 py-2 text-slate-100"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-slate-400 mb-1">Ambiente</label>
-                  <select
-                    value={form.mood}
-                    onChange={(e) => setForm((f) => ({ ...f, mood: e.target.value }))}
-                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-2 text-slate-100"
-                  >
-                    <option value="">Cualquiera</option>
-                    {MOOD_OPTIONS.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">BPM mín</label>
-                  <input
-                    type="number"
-                    value={form.bpmMin ?? ''}
-                    onChange={(e) =>
-                      setForm((f) => ({
-                        ...f,
-                        bpmMin: e.target.value ? Number(e.target.value) : null,
-                      }))
-                    }
-                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-2 font-mono text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">BPM máx</label>
-                  <input
-                    type="number"
-                    value={form.bpmMax ?? ''}
-                    onChange={(e) =>
-                      setForm((f) => ({
-                        ...f,
-                        bpmMax: e.target.value ? Number(e.target.value) : null,
-                      }))
-                    }
-                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-2 font-mono text-slate-100"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-slate-400 mb-1">Intensidades</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {INTENSITY_LEVELS.map((lvl: IntensityLevel) => {
-                    const active = form.intensities.includes(lvl);
-                    return (
-                      <button
-                        key={lvl}
-                        type="button"
-                        onClick={() =>
-                          setForm((f) => ({
-                            ...f,
-                            intensities: active
-                              ? f.intensities.filter((x) => x !== lvl)
-                              : [...f.intensities, lvl],
-                          }))
-                        }
-                        className={`px-2 py-1 rounded border cursor-pointer ${
-                          active
-                            ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200'
-                            : 'border-slate-800 bg-[#090d16] text-slate-400'
-                        }`}
-                      >
-                        {lvl}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
             </div>
 
             {/* 3. Spots / Jingles Rotation */}
             <div className="space-y-3 pt-3 border-t border-slate-800/80">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
                   <Radio className="w-3.5 h-3.5" />
                   3. Rotación automática de Spots / Jingles
@@ -1817,9 +3188,8 @@ export const SchedulerModule: React.FC = () => {
               </div>
 
               {form.spots?.enabled && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
-                  <div>
-                    <label className="block text-slate-400 mb-1">Carpeta de spots</label>
+                <div className="space-y-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+                  <div className="flex flex-col sm:flex-row gap-2">
                     <select
                       value={form.spots.spotFolderId}
                       onChange={(e) =>
@@ -1828,55 +3198,108 @@ export const SchedulerModule: React.FC = () => {
                           spots: { ...f.spots!, spotFolderId: e.target.value },
                         }))
                       }
-                      className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-2 text-slate-100"
+                      className="flex-1 rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-2 text-slate-100"
                     >
                       <option value="">Elegir carpeta de spots...</option>
                       {spotFolders.map((sf) => (
                         <option key={sf.id} value={sf.id}>
-                          {sf.name} ({sf.trackCount})
+                          {sf.name} ({sf.trackCount} archivos)
                         </option>
                       ))}
                     </select>
-                  </div>
-                  <div>
-                    <label className="block text-slate-400 mb-1">1 spot cada N canciones</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={30}
-                      value={form.spots.everyNSongs}
-                      onChange={(e) =>
-                        setForm((f) => ({
-                          ...f,
-                          spots: {
-                            ...f.spots!,
-                            everyNSongs: Math.max(1, Number(e.target.value) || 3),
-                          },
-                        }))
-                      }
-                      className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-2 font-mono text-slate-100"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-slate-400 mb-1">Orden de spots</label>
-                    <select
-                      value={form.spots.rotationMode}
-                      onChange={(e) =>
-                        setForm((f) => ({
-                          ...f,
-                          spots: {
-                            ...f.spots!,
-                            rotationMode: e.target.value as SpotRotationMode,
-                          },
-                        }))
-                      }
-                      className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-2 text-slate-100"
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (supportsFileSystemAccess()) {
+                          const folder = await importFolderViaPicker('spots', null, () =>
+                            spotFolderInputRef.current?.click()
+                          );
+                          if (folder) {
+                            setForm((f) => ({
+                              ...f,
+                              spots: {
+                                spotFolderId: folder.id,
+                                everyNSongs: f.spots?.everyNSongs || 3,
+                                rotationMode: f.spots?.rotationMode || 'random-no-repeat',
+                                insertIntroAtStart: f.spots?.insertIntroAtStart ?? true,
+                                enabled: true,
+                              },
+                            }));
+                          }
+                        } else {
+                          spotFolderInputRef.current?.click();
+                        }
+                      }}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 font-medium text-amber-200 hover:bg-amber-500/20 shrink-0 cursor-pointer"
                     >
-                      <option value="random-no-repeat">Aleatorio sin repetir seguido</option>
-                      <option value="sequential">Secuencial</option>
-                    </select>
+                      <FolderPlus className="w-3.5 h-3.5" />
+                      Agregar carpeta Spots
+                    </button>
                   </div>
-                  <div className="sm:col-span-3">
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-slate-400 mb-1">Intercalar cada N canciones</label>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {[2, 3, 4, 5, 8].map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            onClick={() =>
+                              setForm((f) => ({
+                                ...f,
+                                spots: { ...f.spots!, everyNSongs: n },
+                              }))
+                            }
+                            className={`px-2 py-1 rounded font-mono cursor-pointer ${
+                              form.spots!.everyNSongs === n
+                                ? 'bg-amber-500 text-slate-950 font-semibold'
+                                : 'bg-slate-800 text-slate-300'
+                            }`}
+                          >
+                            {n}
+                          </button>
+                        ))}
+                        <input
+                          type="number"
+                          min={1}
+                          max={50}
+                          value={form.spots.everyNSongs}
+                          onChange={(e) =>
+                            setForm((f) => ({
+                              ...f,
+                              spots: {
+                                ...f.spots!,
+                                everyNSongs: Math.max(1, Number(e.target.value) || 3),
+                              },
+                            }))
+                          }
+                          className="w-16 rounded border border-slate-800 bg-[#090d16] px-2 py-1 font-mono text-slate-100"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Modo de rotación</label>
+                      <select
+                        value={form.spots.rotationMode}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            spots: {
+                              ...f.spots!,
+                              rotationMode: e.target.value as SpotRotationMode,
+                            },
+                          }))
+                        }
+                        className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-2 text-slate-100"
+                      >
+                        <option value="random-no-repeat">Aleatorio sin repetir seguido</option>
+                        <option value="sequential">Secuencial en orden</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
                     <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
                       <input
                         type="checkbox"
@@ -1889,7 +3312,7 @@ export const SchedulerModule: React.FC = () => {
                         }
                         className="accent-amber-500"
                       />
-                      <span>Insertar un spot / intro al inicio del bloque</span>
+                      <span>Insertar pisador / intro al inicio antes de la primera canción</span>
                     </label>
                   </div>
                 </div>

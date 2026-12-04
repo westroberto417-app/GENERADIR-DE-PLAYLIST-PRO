@@ -250,31 +250,36 @@ export function buildLibraryTemplates(
   if (pool.length === 0) return [];
 
   const templates: GeneratorTemplate[] = [];
+  const seenIds = new Set<string>();
   const seenSignatures = new Set<string>();
 
   const tryAdd = (
-    id: string,
+    rawId: string,
     name: string,
     description: string,
     patch: Partial<PlaylistGeneratorConfig>,
     tags: string[]
   ) => {
+    const id = rawId || `dyn-tpl-${templates.length + 1}`;
+    if (seenIds.has(id)) return;
+
     const testCfg = buildTestConfig(patch);
     const matchingCount = pool.filter((t) => matchesTrackFilters(t, testCfg)).length;
     if (matchingCount === 0) return;
 
     const sig = JSON.stringify({
-      g: patch.allowedGenres || [],
+      g: (patch.allowedGenres || []).map((x) => x.trim().toLowerCase()),
       d: patch.decades || [],
       y: patch.years || [],
       bmin: patch.bpmMin ?? null,
       bmax: patch.bpmMax ?? null,
       i: patch.intensities || [],
-      m: patch.moods || [],
+      m: (patch.moods || []).map((x) => x.trim().toLowerCase()),
       mode: patch.mode || '',
     });
     if (seenSignatures.has(sig)) return;
     seenSignatures.add(sig);
+    seenIds.add(id);
 
     templates.push({
       id,

@@ -10,17 +10,26 @@ import {
   ExternalLink,
   FolderPlus,
   History,
+  Play,
   Plus,
   Radio,
+  RefreshCw,
   RotateCcw,
   Save,
+  Send,
   Shuffle,
+  SlidersHorizontal,
+  Square,
   Trash2,
   Wand2,
   X,
 } from 'lucide-react';
-import { addActivityLog, db } from '../db/database';
+import { addActivityLog, db, sessionFileRegistry } from '../db/database';
 import { createDefaultGeneratorConfig, useStudio } from '../context/StudioContext';
+import {
+  fetchElectronTrackFile,
+  isElectronRuntime,
+} from '../services/electronNativeDisk';
 import {
   supportsFileSystemAccess,
   verifyPlaylistFilesOnDisk,
@@ -31,7 +40,11 @@ import {
   buildLibraryTemplates,
   extractLibraryFacets,
 } from '../services/libraryFacetsAndTemplates';
-import { generateSmartPlaylist, matchesTrackFilters } from '../services/playlistEngine';
+import {
+  findBestAlternativeTrack,
+  generateSmartPlaylist,
+  matchesTrackFilters,
+} from '../services/playlistEngine';
 import {
   buildPlaylistOutputPathHint,
   buildRadioBossM3UContent,
@@ -39,12 +52,19 @@ import {
   isFolderPathPendingConfirmation,
 } from '../services/radioboss';
 import {
+  formatVoiceIcon,
+  resolveEffectiveCurve,
+} from '../services/voiceAndGenreInference';
+import {
   CURVE_PRESETS,
-  type CurvePreset,
+  DEFAULT_AUTO_CURVE_SCHEDULE,
+  DEFAULT_INTELLIGENCE_CONFIG,
+  DEFAULT_VOICE_WEIGHTS,
+  type AutoCurveSlot,
+  type FixedCurvePreset,
   type GenerationMode,
   type GeneratorProfile,
   type PathExportMode,
-  type PlaylistGeneratorConfig,
   type PlaylistItem,
   type SavedPlaylist,
 } from '../types/studio';
@@ -84,7 +104,9 @@ export const GeneratorModule: React.FC = () => {
     setGeneratorWarnings: setWarnings,
     generatorEditingId: editingPlaylistId,
     setGeneratorEditingId: setEditingPlaylistId,
+    selectedRadioBossPlaylistId,
     setSelectedRadioBossPlaylistId,
+    playlists,
     importFolderViaPicker,
     importFilesViaInput,
     refreshAll,
@@ -96,6 +118,8 @@ export const GeneratorModule: React.FC = () => {
   const spotFolderInputRef = useRef<HTMLInputElement>(null);
   const musicFolderInputRef = useRef<HTMLInputElement>(null);
   const previewPanelRef = useRef<HTMLDivElement>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
 
   const musicTracks = useMemo(() => tracks.filter((t) => !t.isSpotFolder), [tracks]);
   const musicFolders = useMemo(() => folders.filter((f) => f.role === 'music'), [folders]);
@@ -117,6 +141,24 @@ export const GeneratorModule: React.FC = () => {
   );
   const [isVerifyingDisk, setIsVerifyingDisk] = useState(false);
   const [showReconnectModal, setShowReconnectModal] = useState(false);
+  const [showAutoSlotsEditor, setShowAutoSlotsEditor] = useState(false);
+  const [showGenreWeightsBox, setShowGenreWeightsBox] = useState(false);
+  const [showSendMenu, setShowSendMenu] = useState(false);
+  const [playingUid, setPlayingUid] = useState<string | null>(null);
+  const [swappingUid, setSwappingUid] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+      if (audioUrlRef.current) {
+        URL.revokeObjectURL(audioUrlRef.current);
+        audioUrlRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!config.spots.spotFolderId && spotFolders.length > 0) {
@@ -143,6 +185,10 @@ export const GeneratorModule: React.FC = () => {
         duration: t.duration > 0 ? t.duration : 180,
         bpm: t.bpm,
         intensity: t.intensity,
+        energyScore: t.energyScore ?? null,
+        brightness: t.brightness ?? null,
+        voiceType: t.voiceType ?? null,
+        size: t.size,
         genre: t.genre,
         folderId: t.folderId,
         relativePath: t.relativePath,
@@ -477,15 +523,207 @@ export const GeneratorModule: React.FC = () => {
     [previewFolders, settings.defaultPathMode]
   );
 
+  const effectiveGenreWeights = useMemo(
+    () => ({ ...(settings.genreWeights || {}), ...(config.genreWeights || {}) }),
+    [settings.genreWeights, config.genreWeights]
+  );
+
+  const effectiveCurve = useMemo(
+    () => resolveEffectiveCurve(config.progressiveCurve, settings.autoCurveSchedule),
+    [config.progressiveCurve, settings.autoCurveSchedule]
+  );
+
+  const voiceWeights = useMemo(
+    () => ({ ...DEFAULT_VOICE_WEIGHTS, ...(config.voiceWeights || {}) }),
+    [config.voiceWeights]
+  );
+
+  const intelligenceCfg = useMemo(
+    () => ({ ...DEFAULT_INTELLIGENCE_CONFIG, ...(config.intelligence || {}) }),
+    [config.intelligence]
+  );
+
+  const autoCurveSlots: AutoCurveSlot[] = useMemo(
+    () =>
+      settings.autoCurveSchedule && settings.autoCurveSchedule.length > 0
+        ? settings.autoCurveSchedule
+        : DEFAULT_AUTO_CURVE_SCHEDULE,
+    [settings.autoCurveSchedule]
+  );
+
+  const stopPreviewAudio = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+    setPlayingUid(null);
+  };
+
+  const resolveAudioFileForItem = async (item: PlaylistItem): Promise<File | null> => {
+    const cached = sessionFileRegistry.get(item.trackId);
+    if (cached) return cached;
+
+    if (isElectronRuntime()) {
+      const folder = folders.find((f) => f.id === item.folderId);
+      const fetched = await fetchElectronTrackFile(
+        folder?.windowsBasePath || '',
+        item.relativePath,
+        item.fileName,
+        item.folderId
+      );
+      if (fetched) {
+        sessionFileRegistry.set(item.trackId, fetched);
+        return fetched;
+      }
+    }
+
+    if (supportsFileSystemAccess()) {
+      try {
+        const rec = await db.folderHandles.get(item.folderId);
+        if (rec?.handle) {
+          const parts = item.relativePath.split('/').filter(Boolean);
+          let dir = rec.handle;
+          for (let i = 0; i < parts.length - 1; i++) {
+            dir = await dir.getDirectoryHandle(parts[i]);
+          }
+          const fileName = parts[parts.length - 1] || item.fileName;
+          const fh = await dir.getFileHandle(fileName);
+          const f = await fh.getFile();
+          sessionFileRegistry.set(item.trackId, f);
+          return f;
+        }
+      } catch {
+        // ignore and return null below
+      }
+    }
+    return null;
+  };
+
+  const handleTogglePlayPreview = async (item: PlaylistItem) => {
+    if (playingUid === item.uid) {
+      stopPreviewAudio();
+      return;
+    }
+    stopPreviewAudio();
+    const file = await resolveAudioFileForItem(item);
+    if (!file) {
+      showToast(
+        'warning',
+        'No se pudo reproducir el archivo en esta sesión web. Re-vincula la carpeta en Biblioteca para escuchar audio local.'
+      );
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    audioUrlRef.current = url;
+    const audio = new Audio(url);
+    audioRef.current = audio;
+    setPlayingUid(item.uid);
+    audio.onended = () => {
+      stopPreviewAudio();
+    };
+    audio.onerror = () => {
+      stopPreviewAudio();
+      showToast('error', `El navegador no pudo decodificar "${item.fileName}".`);
+    };
+    try {
+      await audio.play();
+    } catch {
+      stopPreviewAudio();
+    }
+  };
+
+  const handleReplaceWithBestAlternative = async (uid: string) => {
+    setSwappingUid(uid);
+    try {
+      const replacement = await findBestAlternativeTrack(uid, previewItems, config);
+      if (!replacement) {
+        showToast(
+          'warning',
+          'No quedan más alternativas elegibles en el catálogo con los filtros actuales.'
+        );
+        return;
+      }
+      setPreviewItems((prev) => prev.map((it) => (it.uid === uid ? replacement : it)));
+      showToast('success', `Reemplazado por "${replacement.artist} — ${replacement.title}".`);
+    } finally {
+      setSwappingUid(null);
+    }
+  };
+
+  const handleSendToRadioBossQueue = async (mode: 'replace' | 'append') => {
+    setShowSendMenu(false);
+    if (previewItems.length === 0) {
+      showToast('warning', 'Genera o añade al menos una pista antes de enviar.');
+      return;
+    }
+    if (mode === 'append' && selectedRadioBossPlaylistId) {
+      const existing = playlists.find((p) => p.id === selectedRadioBossPlaylistId);
+      if (existing) {
+        const now = Date.now();
+        const appended = previewItems.map((it) => ({
+          ...it,
+          uid: `${it.trackId}_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        }));
+        const combined = [...existing.items, ...appended];
+        const totalDuration = combined.reduce((s, i) => s + i.duration, 0);
+        const spotCount = combined.filter((i) => i.isSpot).length;
+        const updated: SavedPlaylist = {
+          ...existing,
+          updatedAt: now,
+          items: combined,
+          totalDuration,
+          musicCount: combined.length - spotCount,
+          spotCount,
+        };
+        await db.playlists.put(updated);
+        const usageEntries = appended
+          .filter((it) => !it.isSpot)
+          .map((it) => ({
+            id: `${now}_${it.trackId}_${Math.random().toString(36).slice(2, 5)}`,
+            trackId: it.trackId,
+            artistNormalized: normalizeText(it.artist),
+            playlistId: existing.id,
+            playlistName: existing.name,
+            usedAt: now,
+          }));
+        if (usageEntries.length > 0) {
+          await db.usageHistory.bulkAdd(usageEntries);
+        }
+        await refreshAll();
+        showToast(
+          'success',
+          `Se agregaron ${appended.length} pistas a la cola "${existing.name}" en RadioBOSS.`
+        );
+        setActiveModule('radioboss');
+        return;
+      }
+    }
+    await handleSavePlaylist(Boolean(editingPlaylistId), true);
+  };
+
   const actualEnergies = useMemo(() => {
     const trackMap = new Map(tracks.map((t) => [t.id, t]));
     return previewItems
       .filter((it) => !it.isSpot)
       .map((it) => {
+        if (typeof it.energyScore === 'number') return it.energyScore;
         const t = trackMap.get(it.trackId);
         return t?.energyScore ?? 50;
       });
   }, [previewItems, tracks]);
+
+  const previewRowsWithStart = useMemo(() => {
+    let accSec = 0;
+    return previewItems.map((item) => {
+      const startSec = accSec;
+      accSec += item.duration > 0 ? item.duration : 180;
+      return { item, startSec };
+    });
+  }, [previewItems]);
 
   const manualCandidates = useMemo(() => {
     const q = manualSearch.trim().toLowerCase();
@@ -510,7 +748,11 @@ export const GeneratorModule: React.FC = () => {
   }, [usageHistory, config.antiRepeatHours, tracks]);
 
   const eligibleStats = useMemo(() => {
-    const matching = scopedSourceTracks.filter((t) => matchesTrackFilters(t, config) && t.accessible);
+    const matching = scopedSourceTracks.filter(
+      (t) =>
+        t.accessible &&
+        matchesTrackFilters(t, config, effectiveGenreWeights, settings.artistVoices)
+    );
     const recentIds = new Set(recentUsageList.map((u) => u.trackId));
     const eligible =
       config.respectAntiRepeat && config.antiRepeatHours > 0
@@ -520,7 +762,7 @@ export const GeneratorModule: React.FC = () => {
       matchingCount: matching.length,
       eligibleCount: eligible.length,
     };
-  }, [scopedSourceTracks, config, recentUsageList]);
+  }, [scopedSourceTracks, config, effectiveGenreWeights, settings.artistVoices, recentUsageList]);
 
   const hasActiveFilters = Boolean(
     config.templateId ||
@@ -535,7 +777,8 @@ export const GeneratorModule: React.FC = () => {
       config.bpmMax !== null ||
       (config.energyLevels?.length || 0) > 0 ||
       config.intensities.length > 0 ||
-      config.moods.length > 0
+      config.moods.length > 0 ||
+      (config.maxTrackDurationSec && config.maxTrackDurationSec > 0)
   );
 
   const resetFilters = () => {
@@ -546,10 +789,13 @@ export const GeneratorModule: React.FC = () => {
       targetType: prev.targetType,
       targetDurationMin: prev.targetDurationMin,
       targetCount: prev.targetCount,
+      targetSizeMb: prev.targetSizeMb,
       mode: prev.mode,
       noRepeatTracks: prev.noRepeatTracks,
       noRepeatArtists: prev.noRepeatArtists,
       progressiveCurve: prev.progressiveCurve,
+      voiceWeights: prev.voiceWeights,
+      intelligence: prev.intelligence,
       spots: prev.spots,
     }));
     showToast('info', 'Filtros limpiados para usar todo el catálogo musical.');
@@ -660,9 +906,9 @@ export const GeneratorModule: React.FC = () => {
                   </div>
                   {tpl.tags && tpl.tags.length > 0 && (
                     <div className="flex flex-wrap gap-1">
-                      {tpl.tags.slice(0, 3).map((tag) => (
+                      {tpl.tags.slice(0, 3).map((tag, tagIdx) => (
                         <span
-                          key={tag}
+                          key={`${tpl.id}_${tag}_${tagIdx}`}
                           className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] font-mono text-slate-300"
                         >
                           {tag}
@@ -828,13 +1074,14 @@ export const GeneratorModule: React.FC = () => {
             <div className="space-y-3 pt-2 border-t border-slate-800/70 text-xs">
               <div>
                 <label className="block text-slate-400 mb-1.5">
-                  Generar por cantidad de temas o tiempo específico
+                  Límite de la lista (temas, minutos o megabytes)
                 </label>
-                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-[#090d16] border border-slate-800">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 rounded-lg bg-[#090d16] border border-slate-800">
                   {[
-                    { id: 'count' as const, label: 'Cantidad de temas' },
-                    { id: 'duration' as const, label: 'Tiempo específico' },
-                    { id: 'both' as const, label: 'Ambos' },
+                    { id: 'count' as const, label: 'Cantidad' },
+                    { id: 'duration' as const, label: 'Minutos' },
+                    { id: 'sizeMb' as const, label: 'Tamaño (MB)' },
+                    { id: 'both' as const, label: 'Temas + Min' },
                   ].map((opt) => (
                     <button
                       key={opt.id}
@@ -921,6 +1168,40 @@ export const GeneratorModule: React.FC = () => {
                     </div>
                   </div>
                 )}
+                {config.targetType === 'sizeMb' && (
+                  <div className="space-y-1.5">
+                    <label className="block text-slate-400">Tamaño límite (MB)</label>
+                    <input
+                      type="number"
+                      min={10}
+                      max={16384}
+                      value={config.targetSizeMb ?? 250}
+                      onChange={(e) =>
+                        setConfig((c) => ({
+                          ...c,
+                          targetSizeMb: Math.max(10, Number(e.target.value) || 250),
+                        }))
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-3 py-2 font-mono text-slate-100"
+                    />
+                    <div className="flex flex-wrap gap-1">
+                      {[100, 250, 500, 700, 1024].map((mb) => (
+                        <button
+                          key={mb}
+                          type="button"
+                          onClick={() => setConfig((c) => ({ ...c, targetSizeMb: mb }))}
+                          className={`px-2 py-0.5 rounded font-mono text-[10px] cursor-pointer ${
+                            (config.targetSizeMb ?? 250) === mb
+                              ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-500/40'
+                              : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {mb}MB
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <div className={config.targetType === 'both' ? 'sm:col-span-2' : ''}>
                   <label className="block text-slate-400 mb-1.5">Orden / Modo de mezcla</label>
@@ -941,87 +1222,339 @@ export const GeneratorModule: React.FC = () => {
               </div>
             </div>
 
-            {config.mode === 'Progresivo' && (
-              <div className="space-y-3 pt-2 border-t border-slate-800/70">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-cyan-300">
-                    Curva progresiva de intensidad (4 tramos)
-                  </span>
-                  <div className="flex flex-wrap gap-1">
-                    {(Object.keys(CURVE_PRESETS) as Array<Exclude<CurvePreset, 'Personalizada'>>).map(
-                      (preset) => (
-                        <button
-                          key={preset}
-                          type="button"
-                          onClick={() =>
-                            setConfig((c) => ({
-                              ...c,
-                              progressiveCurve: {
-                                preset,
-                                segments: [...CURVE_PRESETS[preset]] as [number, number, number, number],
-                              },
-                            }))
-                          }
-                          className={`px-2 py-1 rounded text-[11px] font-medium cursor-pointer ${
-                            config.progressiveCurve.preset === preset
-                              ? 'bg-cyan-500 text-slate-950'
-                              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                          }`}
+            {/* Ambiente / Curva de Energía (Automática por hora o manual) */}
+            <div className="space-y-3 pt-2 border-t border-slate-800/70">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-cyan-300">
+                  Ambiente / Curva de energía
+                  {config.progressiveCurve.preset === 'Automática' && (
+                    <span className="ml-1.5 font-normal text-[11px] text-emerald-300">
+                      (Ahora: {effectiveCurve.effectivePreset})
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowAutoSlotsEditor((v) => !v)}
+                  className="text-[11px] text-cyan-300 hover:text-cyan-200 underline cursor-pointer"
+                >
+                  {showAutoSlotsEditor ? 'Ocultar franjas horarias' : 'Editar 5 franjas horarias'}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const resolved = resolveEffectiveCurve(
+                      { preset: 'Automática', segments: [50, 50, 50, 50] },
+                      autoCurveSlots
+                    );
+                    setConfig((c) => ({
+                      ...c,
+                      progressiveCurve: {
+                        preset: 'Automática',
+                        segments: resolved.segments,
+                      },
+                    }));
+                  }}
+                  className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                    config.progressiveCurve.preset === 'Automática'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'bg-slate-800 text-emerald-300 hover:bg-slate-700'
+                  }`}
+                >
+                  Automática (según hora)
+                </button>
+                {(Object.keys(CURVE_PRESETS) as Array<FixedCurvePreset>).map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() =>
+                      setConfig((c) => ({
+                        ...c,
+                        progressiveCurve: {
+                          preset,
+                          segments: [...CURVE_PRESETS[preset]] as [number, number, number, number],
+                        },
+                      }))
+                    }
+                    className={`px-2 py-1 rounded text-[11px] font-medium cursor-pointer ${
+                      config.progressiveCurve.preset === preset
+                        ? 'bg-cyan-500 text-slate-950'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+
+              {showAutoSlotsEditor && (
+                <div className="rounded-lg border border-emerald-500/30 bg-[#090d16] p-3 space-y-2 text-[11px]">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-emerald-300">
+                      Franjas horarias para «Automática»
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void updateSettings({ autoCurveSchedule: DEFAULT_AUTO_CURVE_SCHEDULE })
+                      }
+                      className="text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      Restaurar defecto
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {autoCurveSlots.map((slot, sIdx) => (
+                      <div key={sIdx} className="flex items-center gap-1.5">
+                        <span className="text-slate-400 shrink-0">Desde</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={23}
+                          value={slot.startHour}
+                          onChange={(e) => {
+                            const nextHour = Math.max(0, Math.min(23, Number(e.target.value) || 0));
+                            const next = autoCurveSlots.map((it, idx) =>
+                              idx === sIdx ? { ...it, startHour: nextHour } : it
+                            );
+                            void updateSettings({ autoCurveSchedule: next });
+                          }}
+                          className="w-12 rounded border border-slate-800 bg-[#101726] px-1.5 py-1 font-mono text-slate-100"
+                        />
+                        <span className="text-slate-500">h</span>
+                        <select
+                          value={slot.preset}
+                          onChange={(e) => {
+                            const next = autoCurveSlots.map((it, idx) =>
+                              idx === sIdx
+                                ? { ...it, preset: e.target.value as FixedCurvePreset }
+                                : it
+                            );
+                            void updateSettings({ autoCurveSchedule: next });
+                          }}
+                          className="flex-1 rounded border border-slate-800 bg-[#101726] px-2 py-1 text-slate-200"
                         >
-                          {preset}
-                        </button>
-                      )
-                    )}
+                          {(Object.keys(CURVE_PRESETS) as Array<FixedCurvePreset>).map((p) => (
+                            <option key={p} value={p}>
+                              {p}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
                   </div>
                 </div>
+              )}
 
-                <ProgressiveCurveCanvas
-                  segments={config.progressiveCurve.segments}
-                  actualEnergies={actualEnergies}
-                />
+              <ProgressiveCurveCanvas
+                segments={effectiveCurve.segments}
+                actualEnergies={actualEnergies}
+              />
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                {[
+                  'Inicio (0-20%)',
+                  'Desarr. (20-50%)',
+                  'Pico (50-85%)',
+                  'Cierre (85-100%)',
+                ].map((label, idx) => (
+                  <div key={label}>
+                    <div className="flex justify-between text-slate-400 mb-0.5">
+                      <span>{label}</span>
+                      <span className="font-mono text-cyan-300">
+                        {effectiveCurve.segments[idx]}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={5}
+                      max={100}
+                      value={effectiveCurve.segments[idx]}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setConfig((c) => {
+                          const baseSegs = [...effectiveCurve.segments] as [
+                            number,
+                            number,
+                            number,
+                            number
+                          ];
+                          baseSegs[idx] = val;
+                          return {
+                            ...c,
+                            progressiveCurve: { preset: 'Personalizada', segments: baseSegs },
+                          };
+                        });
+                      }}
+                      className="w-full accent-cyan-500"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Voces e Intérpretes + Inteligencia */}
+            <div className="space-y-3 pt-2 border-t border-slate-800/70 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-200">
+                  Voces e intérpretes (0 = excluye · 5 = prioridad)
+                </span>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-cyan-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={voiceWeights.alternateVoices}
+                    onChange={(e) =>
+                      setConfig((c) => ({
+                        ...c,
+                        voiceWeights: { ...voiceWeights, alternateVoices: e.target.checked },
+                      }))
+                    }
+                    className="accent-cyan-500"
+                  />
+                  Alternar voces (♀ / ♂ / 👥)
+                </label>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { key: 'female' as const, label: '♀ Femenina', tint: 'text-pink-300' },
+                  { key: 'male' as const, label: '♂ Masculina', tint: 'text-sky-300' },
+                  { key: 'group' as const, label: '👥 Grupos', tint: 'text-emerald-300' },
+                ].map((v) => {
+                  const val = voiceWeights[v.key];
+                  return (
+                    <div
+                      key={v.key}
+                      className="rounded-lg border border-slate-800 bg-[#090d16] p-2 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className={`font-medium text-[11px] ${v.tint}`}>{v.label}</span>
+                        <span className="font-mono text-[11px] text-slate-300">{val}</span>
+                      </div>
+                      <div className="flex justify-between gap-0.5">
+                        {[0, 1, 2, 3, 4, 5].map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            onClick={() =>
+                              setConfig((c) => ({
+                                ...c,
+                                voiceWeights: { ...voiceWeights, [v.key]: n },
+                              }))
+                            }
+                            className={`flex-1 py-0.5 rounded text-[10px] font-mono cursor-pointer ${
+                              val === n
+                                ? n === 0
+                                  ? 'bg-rose-500 text-white font-semibold'
+                                  : 'bg-cyan-500 text-slate-950 font-semibold'
+                                : 'bg-slate-800 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {n}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Inteligencia (4 controles) */}
+              <div className="rounded-lg border border-slate-800 bg-[#090d16] p-3 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-violet-300">
+                    Inteligencia del musicalizador
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowGenreWeightsBox((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] text-emerald-300 hover:text-emerald-200 cursor-pointer"
+                  >
+                    <SlidersHorizontal className="w-3 h-3" />
+                    Pesos de género ({Object.keys(effectiveGenreWeights).length})
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-[11px]">
                   {[
-                    'Inicio (0-20%)',
-                    'Desarr. (20-50%)',
-                    'Pico (50-85%)',
-                    'Cierre (85-100%)',
-                  ].map((label, idx) => (
-                    <div key={label}>
-                      <div className="flex justify-between text-slate-400 mb-0.5">
-                        <span>{label}</span>
-                        <span className="font-mono text-cyan-300">
-                          {config.progressiveCurve.segments[idx]}
+                    { key: 'genreVariety' as const, label: 'Variedad de géneros' },
+                    { key: 'smoothTransitions' as const, label: 'Transiciones suaves' },
+                    { key: 'styleContrast' as const, label: 'Contraste de estilos' },
+                    { key: 'surpriseFactor' as const, label: 'Azar / sorpresa' },
+                  ].map((ctrl) => (
+                    <div key={ctrl.key}>
+                      <div className="flex justify-between text-slate-300 mb-0.5">
+                        <span>{ctrl.label}</span>
+                        <span className="font-mono text-violet-300">
+                          {intelligenceCfg[ctrl.key]}%
                         </span>
                       </div>
                       <input
                         type="range"
-                        min={5}
+                        min={0}
                         max={100}
-                        value={config.progressiveCurve.segments[idx]}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          setConfig((c) => {
-                            const nextSegs = [...c.progressiveCurve.segments] as [
-                              number,
-                              number,
-                              number,
-                              number
-                            ];
-                            nextSegs[idx] = val;
-                            return {
-                              ...c,
-                              progressiveCurve: { preset: 'Personalizada', segments: nextSegs },
-                            };
-                          });
-                        }}
-                        className="w-full accent-cyan-500"
+                        value={intelligenceCfg[ctrl.key]}
+                        onChange={(e) =>
+                          setConfig((c) => ({
+                            ...c,
+                            intelligence: {
+                              ...intelligenceCfg,
+                              [ctrl.key]: Number(e.target.value),
+                            },
+                          }))
+                        }
+                        className="w-full accent-violet-500"
                       />
                     </div>
                   ))}
                 </div>
+
+                {showGenreWeightsBox && facets.genres.length > 0 && (
+                  <div className="pt-2 border-t border-slate-800/80 grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto">
+                    {facets.genres.map((g) => {
+                      const gw = effectiveGenreWeights[g.value] ?? 3;
+                      return (
+                        <div
+                          key={g.value}
+                          className="flex items-center justify-between gap-2 rounded border border-slate-800/80 bg-[#101726] px-2 py-1"
+                        >
+                          <span className="truncate text-[11px] text-slate-300">{g.value}</span>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            {[0, 1, 2, 3, 4, 5].map((n) => (
+                              <button
+                                key={n}
+                                type="button"
+                                onClick={() =>
+                                  setConfig((c) => ({
+                                    ...c,
+                                    genreWeights: {
+                                      ...(c.genreWeights || {}),
+                                      [g.value]: n,
+                                    },
+                                  }))
+                                }
+                                className={`w-4 h-4 rounded text-[9px] font-mono cursor-pointer ${
+                                  gw === n
+                                    ? n === 0
+                                      ? 'bg-rose-500 text-white'
+                                      : 'bg-emerald-500 text-slate-950 font-semibold'
+                                    : 'bg-slate-800 text-slate-400'
+                                }`}
+                              >
+                                {n}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            )}
+            </div>
 
             {/* Combined Filters (100% Extracted From Library) */}
             <div className="space-y-3 pt-2 border-t border-slate-800/70 text-xs">
@@ -1495,6 +2028,21 @@ export const GeneratorModule: React.FC = () => {
                   </select>
                 </div>
                 <div>
+                  <label className="block text-slate-400 mb-1">Separación mismo álbum</label>
+                  <select
+                    value={config.albumSeparation ?? 1}
+                    onChange={(e) =>
+                      setConfig((c) => ({ ...c, albumSeparation: Number(e.target.value) }))
+                    }
+                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-1.5 text-slate-100"
+                  >
+                    <option value={0}>Sin restricción</option>
+                    <option value={1}>No consecutivos (1)</option>
+                    <option value={2}>Mínimo 2 pistas</option>
+                    <option value={3}>Mínimo 3 pistas</option>
+                  </select>
+                </div>
+                <div>
                   <label className="block text-slate-400 mb-1">Ventana historial (horas)</label>
                   <input
                     type="number"
@@ -1509,6 +2057,29 @@ export const GeneratorModule: React.FC = () => {
                       }))
                     }
                     className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-1.5 font-mono text-slate-100 disabled:opacity-45"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Duración máx. por tema (min)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={120}
+                    placeholder="Sin límite"
+                    value={
+                      config.maxTrackDurationSec && config.maxTrackDurationSec > 0
+                        ? Math.round(config.maxTrackDurationSec / 60)
+                        : ''
+                    }
+                    onChange={(e) => {
+                      const mins = Number(e.target.value);
+                      setConfig((c) => ({
+                        ...c,
+                        maxTrackDurationSec:
+                          e.target.value && mins > 0 ? Math.round(mins * 60) : null,
+                      }));
+                    }}
+                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-1.5 font-mono text-slate-100"
                   />
                 </div>
               </div>
@@ -1773,14 +2344,45 @@ export const GeneratorModule: React.FC = () => {
                 <Download className="w-3.5 h-3.5" />
                 Descargar .{(settings.defaultFormat || 'm3u8').toUpperCase()}
               </button>
-              <button
-                type="button"
-                onClick={() => handleSavePlaylist(Boolean(editingPlaylistId), true)}
-                disabled={previewItems.length === 0}
-                className="inline-flex items-center gap-1 rounded-lg bg-blue-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-400 disabled:opacity-40 cursor-pointer"
-              >
-                Abrir en RadioBOSS
-              </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowSendMenu((v) => !v)}
+                  disabled={previewItems.length === 0}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-400 disabled:opacity-40 cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Enviar lista
+                </button>
+                {showSendMenu && (
+                  <div className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-700 bg-[#101726] p-1.5 z-40 shadow-2xl text-xs space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleSendToRadioBossQueue('replace')}
+                      className="w-full text-left px-3 py-2 rounded-lg text-emerald-200 hover:bg-slate-800 cursor-pointer"
+                    >
+                      ⏩ Al Aire / Reemplazar en RadioBOSS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSendToRadioBossQueue('append')}
+                      className="w-full text-left px-3 py-2 rounded-lg text-cyan-200 hover:bg-slate-800 cursor-pointer"
+                    >
+                      ➕ Agregar a la Cola existente
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSendMenu(false);
+                        void handleDirectExportFile();
+                      }}
+                      className="w-full text-left px-3 py-2 rounded-lg text-slate-200 hover:bg-slate-800 cursor-pointer"
+                    >
+                      💾 Exportar archivo .{(settings.defaultFormat || 'm3u8').toUpperCase()}
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1813,6 +2415,19 @@ export const GeneratorModule: React.FC = () => {
                   Ver en RadioBOSS
                 </button>
               </div>
+            </div>
+          )}
+
+          {previewItems.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <span>Curva objetivo ({effectiveCurve.effectivePreset}) vs energía real de la lista</span>
+                <span className="font-mono text-violet-300">Violeta = temas generados</span>
+              </div>
+              <ProgressiveCurveCanvas
+                segments={effectiveCurve.segments}
+                actualEnergies={actualEnergies}
+              />
             </div>
           )}
 
@@ -1868,7 +2483,7 @@ export const GeneratorModule: React.FC = () => {
             </div>
           ) : (
             <div className="divide-y divide-slate-800/60 max-h-[640px] overflow-y-auto">
-              {previewItems.map((item, idx) => (
+              {previewRowsWithStart.map(({ item, startSec }, idx) => (
                 <div
                   key={item.uid}
                   draggable
@@ -1884,16 +2499,30 @@ export const GeneratorModule: React.FC = () => {
                     setDragIdx(null);
                   }}
                   className={`py-2.5 px-2 flex items-center justify-between gap-2 text-xs transition-colors ${
-                    item.isSpot ? 'bg-amber-500/5 hover:bg-amber-500/10' : 'hover:bg-slate-800/35'
+                    playingUid === item.uid
+                      ? 'bg-cyan-500/15'
+                      : item.isSpot
+                      ? 'bg-amber-500/5 hover:bg-amber-500/10'
+                      : 'hover:bg-slate-800/35'
                   }`}
                 >
-                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                    <span className="font-mono tabular-nums text-slate-500 w-6 text-right shrink-0">
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <span className="font-mono tabular-nums text-[11px] text-cyan-400/90 w-12 shrink-0">
+                      {formatDuration(startSec)}
+                    </span>
+                    <span className="font-mono tabular-nums text-slate-500 w-5 text-right shrink-0">
                       {idx + 1}
                     </span>
-                    {item.isSpot && (
+                    {item.isSpot ? (
                       <span className="rounded px-1.5 py-0.5 text-[10px] font-mono font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/35 shrink-0">
                         SPOT
+                      </span>
+                    ) : (
+                      <span
+                        className="w-5 text-center shrink-0 text-xs"
+                        title="Tipo de voz"
+                      >
+                        {formatVoiceIcon(item.voiceType)}
                       </span>
                     )}
 
@@ -1945,16 +2574,47 @@ export const GeneratorModule: React.FC = () => {
                         </p>
                         <p className="text-[11px] text-slate-500 truncate font-mono">
                           {item.genre} · {item.bpm ? `${item.bpm} BPM` : 'BPM —'} ·{' '}
-                          {item.intensity || 'Sin intensidad'}
+                          {typeof item.energyScore === 'number'
+                            ? `Energía ${item.energyScore}`
+                            : item.intensity || 'Sin energía'}
                         </p>
                       </div>
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1 shrink-0">
-                    <span className="font-mono tabular-nums text-slate-300 mr-1.5">
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <span className="font-mono tabular-nums text-slate-300 mr-1">
                       {formatDuration(item.duration)}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleTogglePlayPreview(item)}
+                      className={`p-1 rounded cursor-pointer ${
+                        playingUid === item.uid
+                          ? 'text-cyan-300 bg-cyan-500/20'
+                          : 'text-slate-400 hover:text-emerald-300'
+                      }`}
+                      title={playingUid === item.uid ? 'Detener escucha' : 'Escuchar tema'}
+                    >
+                      {playingUid === item.uid ? (
+                        <Square className="w-3.5 h-3.5" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={swappingUid === item.uid}
+                      onClick={() => void handleReplaceWithBestAlternative(item.uid)}
+                      className="p-1 text-slate-400 hover:text-cyan-300 disabled:opacity-35 cursor-pointer"
+                      title="Cambiar por la mejor alternativa"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          swappingUid === item.uid ? 'animate-spin text-cyan-400' : ''
+                        }`}
+                      />
+                    </button>
                     <button
                       type="button"
                       onClick={() => moveItem(idx, -1)}

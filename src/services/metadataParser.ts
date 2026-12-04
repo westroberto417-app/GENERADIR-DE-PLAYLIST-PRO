@@ -1,5 +1,6 @@
 import { parseBlob } from 'music-metadata';
 import type { DataOrigin, TrackOrigins, TrackRecord } from '../types/studio';
+import { estimateArtistVoice } from './voiceAndGenreInference';
 
 export function deriveDecade(year: number | null): string {
   if (!year || year < 1920 || year > 2099) return 'Desconocida';
@@ -243,6 +244,7 @@ export async function extractTrackMetadata(
   const safeDuration = Math.max(0, sanitizeFiniteInt(duration, 0));
   const id = `${folderId}::${relativePath}`;
   const decade = deriveDecade(year);
+  const voiceGuess = isSpotFolder ? { voiceType: null, estimated: true } : estimateArtistVoice(artist);
 
   return {
     id,
@@ -269,11 +271,16 @@ export async function extractTrackMetadata(
     energyScore: null,
     energyLevel: null,
     intensity: null,
+    brightness: null,
     danceability: null,
     danceabilityLabel: null,
     valence: null,
     valenceLabel: null,
     mood: 'Desconocido',
+    voiceType: voiceGuess.voiceType,
+    voiceEstimated: voiceGuess.estimated,
+    preference: 'normal',
+    genreEstimated: false,
     origins,
     analysisStatus: 'pending',
     accessible: true,

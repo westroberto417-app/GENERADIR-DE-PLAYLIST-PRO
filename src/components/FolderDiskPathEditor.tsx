@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { db } from '../db/database';
 import { useStudio } from '../context/StudioContext';
+import { isElectronRuntime, registerElectronMusicFolder } from '../services/electronNativeDisk';
 import {
   isFolderPathPendingConfirmation,
   normalizeWindowsFolderPath,
@@ -78,6 +79,9 @@ export const FolderDiskPathEditor: React.FC<FolderDiskPathEditorProps> = ({
         windowsBasePath: normalized,
         pathConfirmed: true,
       });
+      if (isElectronRuntime()) {
+        await registerElectronMusicFolder(folder.id, normalized, folder.name, folder.role);
+      }
       setDrafts((prev) => ({ ...prev, [folder.id]: normalized }));
       await refreshAll();
       showToast('success', `Ruta en disco guardada para "${folder.name}": ${normalized}`);

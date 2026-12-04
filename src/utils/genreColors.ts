@@ -238,10 +238,16 @@ export function resolveTaskVisualGenre(
     }
   }
 
-  if (task.mood) {
+  const resolvedMoods =
+    task.moods && task.moods.length > 0
+      ? task.moods
+      : task.mood && task.mood !== 'Todos'
+      ? [task.mood]
+      : [];
+  if (resolvedMoods.length > 0) {
     return {
-      primaryGenre: task.mood,
-      allGenres: [task.mood],
+      primaryGenre: resolvedMoods[0],
+      allGenres: resolvedMoods,
     };
   }
 

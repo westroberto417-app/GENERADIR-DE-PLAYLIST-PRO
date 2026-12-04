@@ -4,6 +4,13 @@ import type {
   SavedPlaylist,
   ScheduledTask,
 } from '../types/studio';
+import {
+  getElectronDiskStatus,
+  isElectronRuntime,
+  pickElectronOutputFolder,
+  setElectronOutputFolder,
+  writePlaylistViaElectronDisk,
+} from './electronNativeDisk';
 import { detectNativeFolderBasePath, supportsFileSystemAccess } from './fileAccessService';
 import { normalizeText } from './metadataParser';
 import { generateSmartPlaylist } from './playlistEngine';
@@ -80,6 +87,61 @@ type PermissionCapableDirectoryHandle = FileSystemDirectoryHandle & {
 export async function getSchedulerDirectoryStatus(
   handleId: string = SCHEDULER_GLOBAL_OUTPUT_HANDLE_ID
 ): Promise<SchedulerDirectoryStatus> {
+  if (isElectronRuntime()) {
+    const [eStatus, settings] = await Promise.all([getElectronDiskStatus(), getSettings()]);
+    if (eStatus.available) {
+      if (handleId === SCHEDULER_GLOBAL_OUTPUT_HANDLE_ID) {
+        let resolvedDir = eStatus.outputDir;
+        if (!resolvedDir && settings.schedulerOutputWindowsPath) {
+          const synced = await setElectronOutputFolder(settings.schedulerOutputWindowsPath, {
+            scope: 'global',
+          });
+          if (synced.ok && synced.outputDir) {
+            resolvedDir = synced.outputDir;
+          }
+        }
+        if (resolvedDir) {
+          const folderLabel =
+            resolvedDir.split(/[\\/]/).filter(Boolean).pop() || resolvedDir;
+          if (
+            settings.schedulerOutputWindowsPath !== normalizeWindowsFolderPath(resolvedDir) ||
+            settings.schedulerOutputFolderName !== folderLabel
+          ) {
+            await saveSettings({
+              schedulerOutputWindowsPath: normalizeWindowsFolderPath(resolvedDir),
+              schedulerOutputFolderName: folderLabel,
+            });
+          }
+          return {
+            supported: true,
+            hasHandle: true,
+            folderName: folderLabel,
+            permission: 'granted',
+          };
+        }
+      } else if (handleId.startsWith('scheduler_output_')) {
+        const taskId = handleId.slice('scheduler_output_'.length);
+        const customDir = eStatus.customOutputDirs[taskId] || '';
+        if (customDir) {
+          const folderLabel =
+            customDir.split(/[\\/]/).filter(Boolean).pop() || customDir;
+          return {
+            supported: true,
+            hasHandle: true,
+            folderName: folderLabel,
+            permission: 'granted',
+          };
+        }
+      }
+      return {
+        supported: true,
+        hasHandle: false,
+        folderName: '',
+        permission: 'unlinked',
+      };
+    }
+  }
+
   if (!supportsFileSystemAccess()) {
     const settings = await getSettings();
     return {
@@ -125,6 +187,44 @@ export async function pickSchedulerOutputDirectory(
   detectedWindowsPath?: string;
   error?: string;
 }> {
+  if (isElectronRuntime()) {
+    const isCustomTask = handleId !== SCHEDULER_GLOBAL_OUTPUT_HANDLE_ID && handleId.startsWith('scheduler_output_');
+    const taskId = isCustomTask ? handleId.slice('scheduler_output_'.length) : undefined;
+    const picked = await pickElectronOutputFolder({
+      scope: isCustomTask ? 'task' : 'global',
+      taskId,
+    });
+    if (picked.canceled) {
+      return { ok: false, folderName: '' };
+    }
+    if (picked.ok && picked.outputDir) {
+      const normPath = normalizeWindowsFolderPath(picked.outputDir);
+      const folderName = picked.folderName || normPath.split(/[\\/]/).filter(Boolean).pop() || normPath;
+      if (!isCustomTask) {
+        await saveSettings({
+          schedulerOutputFolderName: folderName,
+          schedulerOutputWindowsPath: normPath,
+        });
+      }
+      await addActivityLog(
+        'scheduler',
+        'success',
+        isCustomTask
+          ? `Carpeta exclusiva Windows vinculada: "${folderName}"`
+          : `Carpeta nativa Windows vinculada: "${folderName}"`,
+        `Escritura automática permanente habilitada en ${normPath} (sin volver a pedir permisos).`
+      );
+      return {
+        ok: true,
+        folderName,
+        detectedWindowsPath: normPath,
+      };
+    }
+    if (picked.error) {
+      return { ok: false, folderName: '', error: picked.error };
+    }
+  }
+
   if (!supportsFileSystemAccess()) {
     return {
       ok: false,
@@ -216,6 +316,12 @@ export async function pickSchedulerOutputDirectory(
 export async function requestSchedulerDirectoryPermission(
   handleId: string = SCHEDULER_GLOBAL_OUTPUT_HANDLE_ID
 ): Promise<PermissionState | 'unlinked'> {
+  if (isElectronRuntime()) {
+    const status = await getSchedulerDirectoryStatus(handleId);
+    if (status.hasHandle && status.permission === 'granted') {
+      return 'granted';
+    }
+  }
   const rec = await db.folderHandles.get(handleId);
   if (!rec?.handle) return 'unlinked';
   const handle = rec.handle as PermissionCapableDirectoryHandle;
@@ -229,6 +335,29 @@ export async function requestSchedulerDirectoryPermission(
   }
 }
 
+export async function requestAllSavedFolderPermissions(): Promise<void> {
+  if (isElectronRuntime() || !supportsFileSystemAccess()) return;
+  const allHandles = await db.folderHandles.toArray();
+  for (const rec of allHandles) {
+    if (!rec.handle) continue;
+    const mode: 'read' | 'readwrite' = rec.folderId.startsWith('scheduler_output_')
+      ? 'readwrite'
+      : 'read';
+    const handle = rec.handle as FileSystemDirectoryHandle & {
+      queryPermission?: (desc: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+      requestPermission?: (desc: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+    };
+    try {
+      const current = handle.queryPermission ? await handle.queryPermission({ mode }) : 'granted';
+      if (current !== 'granted' && handle.requestPermission) {
+        await handle.requestPermission({ mode });
+      }
+    } catch {
+      // ignore individual handle permission denial
+    }
+  }
+}
+
 async function writePlaylistContentToTaskFolder(
   task: ScheduledTask,
   fileName: string,
@@ -239,6 +368,40 @@ async function writePlaylistContentToTaskFolder(
   folderName: string;
   detail: string;
 }> {
+  // In Windows desktop EXE (Electron), write directly to Windows filesystem without Chromium permission prompts
+  if (isElectronRuntime()) {
+    const settings = await getSettings();
+    const isCustom = task.outputFolderMode === 'custom';
+    const targetDir = isCustom ? '' : settings.schedulerOutputWindowsPath || '';
+    const nativeRes = await writePlaylistViaElectronDisk(
+      fileName,
+      content,
+      targetDir,
+      isCustom ? task.id : undefined
+    );
+    if (nativeRes.ok) {
+      const folderLabel =
+        nativeRes.folderName || settings.schedulerOutputFolderName || task.outputFolderName || 'Disco';
+      return {
+        status: 'written',
+        folderName: folderLabel,
+        detail: `Archivo "${fileName}" guardado y sobrescrito en "${folderLabel}".`,
+      };
+    }
+    if (nativeRes.code === 'NO_FOLDER') {
+      const checkId = isCustom ? getTaskOutputHandleId(task.id) : SCHEDULER_GLOBAL_OUTPUT_HANDLE_ID;
+      const savedRec = await db.folderHandles.get(checkId);
+      if (!savedRec?.handle) {
+        return {
+          status: 'no-folder',
+          folderName: task.outputFolderName || '',
+          detail:
+            'Elige una carpeta de salida en Programador (botón "Elegir carpeta en disco") para guardar automáticamente sin volver a pedir permisos.',
+        };
+      }
+    }
+  }
+
   if (!supportsFileSystemAccess()) {
     return {
       status: 'unsupported',
@@ -320,27 +483,43 @@ export async function executeScheduledTask(
 
   const cfg: PlaylistGeneratorConfig = {
     name: basePlaylistName,
-    templateId: '',
+    templateId: task.templateId || '',
     sourceScope: task.sourceScope || 'all',
     sourceFolderId: task.sourceFolderId || '',
     targetType: task.targetType,
     targetDurationMin: task.targetDurationMin,
     targetCount: task.targetCount,
-    mode: task.mode || (task.mood ? 'Por ambiente' : 'Combinado'),
-    progressiveCurve: { preset: 'Ascendente', segments: [30, 55, 78, 90] },
+    targetSizeMb: task.targetSizeMb ?? 250,
+    mode:
+      task.mode ||
+      (task.mood || (task.moods && task.moods.length > 0) ? 'Por ambiente' : 'Combinado'),
+    progressiveCurve: task.progressiveCurve
+      ? {
+          preset: task.progressiveCurve.preset,
+          segments: [...task.progressiveCurve.segments] as [number, number, number, number],
+        }
+      : { preset: 'Automática', segments: [28, 48, 68, 82] },
     allowedGenres: task.allowedGenres || [],
     excludedGenres: task.excludedGenres || [],
+    genreWeights: task.genreWeights ? { ...task.genreWeights } : settings.genreWeights ? { ...settings.genreWeights } : {},
     decades: task.decades || [],
-    years: [],
-    includedArtists: [],
-    excludedArtists: [],
+    years: task.years || [],
+    includedArtists: task.includedArtists || [],
+    excludedArtists: task.excludedArtists || [],
     bpmMin: task.bpmMin,
     bpmMax: task.bpmMax,
-    energyMin: null,
-    energyMax: null,
-    energyLevels: [],
+    energyMin: task.energyMin ?? null,
+    energyMax: task.energyMax ?? null,
+    energyLevels: task.energyLevels || [],
     intensities: task.intensities || [],
-    moods: task.mood ? [task.mood] : [],
+    moods:
+      task.moods && task.moods.length > 0
+        ? task.moods
+        : task.mood && task.mood !== 'Todos'
+        ? [task.mood]
+        : [],
+    voiceWeights: task.voiceWeights ? { ...task.voiceWeights } : undefined,
+    intelligence: task.intelligence ? { ...task.intelligence } : undefined,
     noRepeatTracks: task.noRepeatTracks !== false,
     noRepeatArtists: task.noRepeatArtists !== false,
     respectAntiRepeat: task.respectAntiRepeat ?? true,
@@ -351,6 +530,8 @@ export async function executeScheduledTask(
       typeof task.artistSeparation === 'number'
         ? task.artistSeparation
         : settings.artistSeparation,
+    albumSeparation: typeof task.albumSeparation === 'number' ? task.albumSeparation : 1,
+    maxTrackDurationSec: task.maxTrackDurationSec ?? null,
     spots: task.spots || {
       enabled: false,
       spotFolderId: '',
@@ -547,7 +728,7 @@ export interface SchedulerCheckSummary {
 }
 
 export async function flushPendingDiskWrites(): Promise<number> {
-  if (!supportsFileSystemAccess()) return 0;
+  if (!supportsFileSystemAccess() && !isElectronRuntime()) return 0;
   const schedules = await db.schedules.toArray();
   const pending = schedules.filter(
     (t) =>
@@ -611,10 +792,10 @@ export async function flushPendingDiskWrites(): Promise<number> {
   return flushed;
 }
 
-const CATCH_UP_ARMED_WINDOW_MS = 3 * 60 * 60 * 1000; // 3 hours catch-up if tab was backgrounded/asleep
-const CATCH_UP_LEGACY_WINDOW_MS = 15 * 60 * 1000; // 15 min catch-up for legacy tasks without armedAt
+const CATCH_UP_WINDOW_MS = 12 * 60 * 60 * 1000; // 12 hours catch-up so missed morning/night blocks recover reliably
 
 let activeCheckPromise: Promise<SchedulerCheckSummary> | null = null;
+let queuedRecheckNeeded = false;
 
 async function runCheckDueSchedulesInternal(): Promise<SchedulerCheckSummary> {
   const schedules = await db.schedules.toArray();
@@ -660,12 +841,8 @@ async function runCheckDueSchedulesInternal(): Promise<SchedulerCheckSummary> {
 
       const isCurrentMinute = timeStr === currentHHMM;
       if (!isCurrentMinute) {
-        if (typeof task.armedAt === 'number') {
-          if (slotEndMs < task.armedAt) continue;
-          if (nowMs - slotMs > CATCH_UP_ARMED_WINDOW_MS) continue;
-        } else {
-          if (nowMs - slotMs > CATCH_UP_LEGACY_WINDOW_MS) continue;
-        }
+        if (typeof task.armedAt === 'number' && slotEndMs < task.armedAt) continue;
+        if (nowMs - slotMs > CATCH_UP_WINDOW_MS) continue;
       }
 
       dueSlots.push({ timeStr, slotKey, slotMs });
@@ -720,6 +897,7 @@ async function runCheckDueSchedulesInternal(): Promise<SchedulerCheckSummary> {
 
 export async function checkDueSchedules(): Promise<SchedulerCheckSummary> {
   if (activeCheckPromise) {
+    queuedRecheckNeeded = true;
     return activeCheckPromise;
   }
 
@@ -760,6 +938,12 @@ export async function checkDueSchedules(): Promise<SchedulerCheckSummary> {
 
   activeCheckPromise = runWithCrossTabLock().finally(() => {
     activeCheckPromise = null;
+    if (queuedRecheckNeeded) {
+      queuedRecheckNeeded = false;
+      window.setTimeout(() => {
+        void checkDueSchedules();
+      }, 150);
+    }
   });
   return activeCheckPromise;
 }

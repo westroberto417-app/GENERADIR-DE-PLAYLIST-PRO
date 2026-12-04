@@ -8,6 +8,39 @@ import {VitePWA} from 'vite-plugin-pwa';
 export default defineConfig(() => {
   return {
     plugins: [
+      {
+        name: 'disable-dev-sw-hmr-bridge',
+        apply: 'serve' as const,
+        enforce: 'pre' as const,
+        resolveId(id: string) {
+          if (id === '/@vite-plugin-pwa/pwa-entry-point-loaded') {
+            return '\0safe-noop-pwa-entry-point-loaded';
+          }
+          return undefined;
+        },
+        load(id: string) {
+          if (id === '\0safe-noop-pwa-entry-point-loaded') {
+            return 'export default function registerDevSW() {}';
+          }
+          return undefined;
+        },
+        configureServer(server) {
+          server.middlewares.use('/dev-sw.js', (_req, res) => {
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            res.end(
+              "self.addEventListener('install',()=>self.skipWaiting());" +
+                "self.addEventListener('activate',(e)=>{e.waitUntil((async()=>{try{" +
+                "const keys=await caches.keys();await Promise.all(keys.map(k=>caches.delete(k)));" +
+                "await self.registration.unregister();" +
+                "const cs=await self.clients.matchAll({type:'window',includeUncontrolled:true});" +
+                "for(const c of cs){c.navigate(c.url);}" +
+                "}catch{}})());});"
+            );
+          });
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({
@@ -82,29 +115,29 @@ export default defineConfig(() => {
                 request.mode !== 'navigate' &&
                 !url.pathname.startsWith('/__') &&
                 !url.pathname.startsWith('/_') &&
+                !url.pathname.startsWith('/@') &&
+                !url.pathname.startsWith('/src/') &&
+                !url.pathname.startsWith('/node_modules/') &&
                 !url.pathname.startsWith('/api/') &&
                 !url.pathname.endsWith('/sw.js') &&
                 !url.pathname.endsWith('/dev-sw.js') &&
                 !url.pathname.startsWith('/assets/aistudio/'),
-              handler: 'NetworkFirst',
+              handler: 'StaleWhileRevalidate',
               options: {
-                cacheName: 'smartplay-app-runtime',
-                networkTimeoutSeconds: 2,
+                cacheName: 'smartplay-app-runtime-v2',
                 expiration: {
                   maxEntries: 400,
                   maxAgeSeconds: 60 * 60 * 24 * 30,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
-          navigateFallbackAllowlist: [/^\/($|index\.html)/],
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like
@@ -127,6 +160,7 @@ export default defineConfig(() => {
       },
     ],
     resolve: {
+      dedupe: ['react', 'react-dom'],
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
@@ -138,7 +172,8 @@ export default defineConfig(() => {
       host: '0.0.0.0',
       port: 3000,
       allowedHosts: true as const,
-      hmr: process.env.DISABLE_HMR !== 'true',
+      hmr: false,
+      forwardConsole: false,
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
     preview: {

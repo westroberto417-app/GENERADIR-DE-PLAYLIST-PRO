@@ -250,9 +250,9 @@ const StudioShell: React.FC = () => {
       </aside>
 
       {/* Main Viewport */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-h-screen pb-20 lg:pb-6">
+      <div className="flex-1 min-w-0 lg:pl-64 flex flex-col min-h-screen pb-20 lg:pb-6">
         {/* Top Bar */}
-        <header className="sticky top-0 z-20 h-14 border-b border-slate-800/80 bg-[#090d16]/90 backdrop-blur-md px-4 lg:px-6 flex items-center justify-between gap-3">
+        <header className="sticky top-0 z-20 min-h-14 border-b border-slate-800/80 bg-[#090d16]/90 backdrop-blur-md px-4 lg:px-6 py-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -267,7 +267,7 @@ const StudioShell: React.FC = () => {
             </h1>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
             <button
               type="button"
               onClick={() => setActiveModule('analyzer')}
@@ -304,7 +304,7 @@ const StudioShell: React.FC = () => {
                   type="button"
                   onClick={() => void authorizeSchedulerDiskAndFlush()}
                   className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30 whitespace-nowrap shrink-0 cursor-pointer"
-                  title="Haz clic para autorizar la escritura automática en tu carpeta de disco tras abrir el navegador"
+                  title="Haz clic para autorizar todas tus carpetas en un solo paso (si Chrome/Edge pregunta, elige 'Permitir en cada visita')"
                 >
                   <CalendarClock className="w-3.5 h-3.5 text-amber-300" />
                   Autorizar disco
@@ -385,7 +385,7 @@ const StudioShell: React.FC = () => {
         </header>
 
         {/* Active Module Content */}
-        <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 min-w-0 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
           {isLoading ? (
             <div className="py-20 text-center text-sm text-slate-400 flex items-center justify-center gap-2">
               <Sparkles className="w-4 h-4 text-cyan-400 animate-spin" />

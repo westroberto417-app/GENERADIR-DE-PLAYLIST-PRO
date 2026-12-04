@@ -1,12 +1,21 @@
-import { addActivityLog, db, sessionFileRegistry } from '../db/database';
+import { addActivityLog, db, getSettings, sessionFileRegistry } from '../db/database';
 import {
   SUPPORTED_AUDIO_EXTENSIONS,
   type LinkedFolder,
   type SavedPlaylist,
   type TrackRecord,
 } from '../types/studio';
-import { extractTrackMetadata } from './metadataParser';
+import {
+  checkElectronFilesExist,
+  fetchElectronTrackFile,
+  isElectronRuntime,
+  pickElectronOutputFolder,
+  registerElectronMusicFolder,
+  scanElectronMusicFolder,
+} from './electronNativeDisk';
+import { extractTrackMetadata, normalizeText } from './metadataParser';
 import { isFolderPathPendingConfirmation, normalizeWindowsFolderPath } from './radioboss';
+import { estimateArtistVoice } from './voiceAndGenreInference';
 
 export interface ScanProgress {
   phase: 'discovering' | 'parsing' | 'done' | 'cancelled';
@@ -196,6 +205,285 @@ export async function scanDirectoryWithHandle(
   );
 }
 
+export async function scanElectronDirectory(
+  role: 'music' | 'spots',
+  existingFolderId: string | null,
+  signal: AbortSignal,
+  onProgress: (p: ScanProgress) => void,
+  explicitDirPath?: string
+): Promise<{ folder: LinkedFolder; summary: ScanProgress } | null> {
+  let targetDir = explicitDirPath?.trim() || '';
+  let pickedFolderId = existingFolderId || '';
+  let pickedFolderName = '';
+
+  if (!targetDir) {
+    const picked = await pickElectronOutputFolder({
+      scope: 'music',
+      folderId: existingFolderId || undefined,
+      role,
+    });
+    if (picked.canceled || !picked.outputDir) {
+      return null;
+    }
+    targetDir = picked.outputDir;
+    pickedFolderId = existingFolderId || picked.folderId || '';
+    pickedFolderName = picked.folderName || '';
+  }
+
+  const normBase = normalizeWindowsFolderPath(targetDir);
+  const folderName =
+    pickedFolderName || normBase.split(/[\\/]/).filter(Boolean).pop() || normBase || 'Música';
+  const folderId =
+    pickedFolderId ||
+    `fs_${folderName.replace(/[^a-zA-Z0-9_-]/g, '_')}_${Date.now().toString(36)}`;
+
+  await registerElectronMusicFolder(folderId, normBase, folderName, role);
+
+  onProgress({
+    phase: 'discovering',
+    totalDiscovered: 0,
+    processed: 0,
+    added: 0,
+    updated: 0,
+    skippedUnchanged: 0,
+    currentFile: `Explorando ${normBase}...`,
+  });
+
+  const scanRes = await scanElectronMusicFolder(normBase);
+  if (!scanRes.ok || !scanRes.files) {
+    throw new Error(scanRes.error || 'No se pudo leer la carpeta seleccionada en Windows.');
+  }
+
+  const scannedEntries = scanRes.files;
+  const [existingTracks, settings] = await Promise.all([
+    db.tracks.where('folderId').equals(folderId).toArray(),
+    getSettings(),
+  ]);
+  const voiceOverrides = settings.artistVoices || {};
+  const existingById = new Map<string, TrackRecord>(existingTracks.map((t) => [t.id, t]));
+  const isSpotFolder = role === 'spots';
+
+  const seenIds = new Set<string>();
+  const batchToPut: TrackRecord[] = [];
+  const toParse: Array<{ relativePath: string; fileName: string; existing?: TrackRecord }> = [];
+
+  let added = 0;
+  let updated = 0;
+  let skippedUnchanged = 0;
+  let processed = 0;
+
+  for (const entry of scannedEntries) {
+    if (signal.aborted) break;
+    const id = `${folderId}::${entry.relativePath}`;
+    seenIds.add(id);
+
+    const existing = existingById.get(id);
+    const sameMeta =
+      existing &&
+      existing.size === entry.size &&
+      Math.abs(existing.lastModified - entry.lastModified) <= 2000;
+
+    if (sameMeta) {
+      const hadFalseError =
+        existing.analysisStatus === 'error' &&
+        (existing.analysisError?.includes('no disponible en esta sesión') ||
+          existing.analysisError?.includes('Re-vincula'));
+      if (
+        !existing.accessible ||
+        existing.missingOnDisk ||
+        existing.isSpotFolder !== isSpotFolder ||
+        hadFalseError
+      ) {
+        batchToPut.push({
+          ...existing,
+          accessible: true,
+          missingOnDisk: false,
+          isSpotFolder,
+          analysisStatus: hadFalseError ? 'pending' : existing.analysisStatus,
+          analysisError: hadFalseError ? undefined : existing.analysisError,
+          lastVerifiedAt: Date.now(),
+        });
+      }
+      skippedUnchanged++;
+      processed++;
+    } else {
+      toParse.push({ relativePath: entry.relativePath, fileName: entry.fileName, existing });
+    }
+  }
+
+  let cursor = 0;
+  let lastReportAt = 0;
+  let flushChain = Promise.resolve();
+
+  const enqueueFlush = (force = false) => {
+    if (batchToPut.length === 0) return;
+    if (!force && batchToPut.length < 100) return;
+    const chunk = batchToPut.splice(0, batchToPut.length);
+    flushChain = flushChain.then(() => safeBulkPutTracks(chunk));
+  };
+
+  const reportThrottled = (currentFile: string, force = false) => {
+    const now = performance.now();
+    if (!force && now - lastReportAt < 100) return;
+    lastReportAt = now;
+    onProgress({
+      phase: 'parsing',
+      totalDiscovered: scannedEntries.length,
+      processed,
+      added,
+      updated,
+      skippedUnchanged,
+      currentFile,
+    });
+  };
+
+  if (toParse.length > 0 && !signal.aborted) {
+    reportThrottled(toParse[0].relativePath, true);
+    const workerCount = Math.min(getScanConcurrency(), toParse.length);
+
+    const runWorker = async () => {
+      while (true) {
+        if (signal.aborted) return;
+        const idx = cursor++;
+        if (idx >= toParse.length) return;
+        const { relativePath, fileName, existing } = toParse[idx];
+        const id = `${folderId}::${relativePath}`;
+
+        const file = await fetchElectronTrackFile(normBase, relativePath, fileName, folderId);
+        let parsed: TrackRecord;
+        if (file) {
+          sessionFileRegistry.set(id, file);
+          try {
+            parsed = await extractTrackMetadata(
+              file,
+              folderId,
+              folderName,
+              relativePath,
+              isSpotFolder
+            );
+          } catch {
+            parsed = buildEmergencyFallbackTrack(
+              file,
+              folderId,
+              folderName,
+              relativePath,
+              isSpotFolder
+            );
+          }
+        } else {
+          const emptyFile = new File([], fileName, { lastModified: Date.now() });
+          parsed = buildEmergencyFallbackTrack(
+            emptyFile,
+            folderId,
+            folderName,
+            relativePath,
+            isSpotFolder
+          );
+        }
+
+        if (existing) {
+          if (existing.origins?.title === 'MANUAL') parsed.title = existing.title;
+          if (existing.origins?.artist === 'MANUAL') parsed.artist = existing.artist;
+          if (existing.origins?.genre === 'MANUAL') parsed.genre = existing.genre;
+          if (existing.origins?.year === 'MANUAL') {
+            parsed.year = existing.year;
+            parsed.decade = existing.decade;
+          }
+          if (existing.origins?.bpm === 'MANUAL' && existing.bpm) {
+            parsed.bpm = existing.bpm;
+            parsed.bpmConfidence = existing.bpmConfidence ?? 100;
+            parsed.origins.bpm = 'MANUAL';
+          }
+          if (existing.preference) parsed.preference = existing.preference;
+          if (existing.voiceEstimated === false) {
+            parsed.voiceType = existing.voiceType ?? null;
+            parsed.voiceEstimated = false;
+          }
+          updated++;
+        } else {
+          added++;
+        }
+
+        if (!isSpotFolder && parsed.voiceEstimated !== false) {
+          const vg = estimateArtistVoice(parsed.artist, voiceOverrides);
+          parsed.voiceType = vg.voiceType;
+          parsed.voiceEstimated = vg.estimated;
+        } else if (!isSpotFolder) {
+          const normArt = normalizeText(parsed.artist);
+          if (normArt && Object.prototype.hasOwnProperty.call(voiceOverrides, normArt)) {
+            parsed.voiceType = voiceOverrides[normArt] ?? null;
+            parsed.voiceEstimated = false;
+          }
+        }
+
+        batchToPut.push(parsed);
+        processed++;
+        enqueueFlush(false);
+        reportThrottled(relativePath, false);
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  }
+
+  enqueueFlush(true);
+  await flushChain;
+
+  if (!signal.aborted && existingTracks.length > 0) {
+    const missingTracks: TrackRecord[] = [];
+    for (const prev of existingTracks) {
+      if (!seenIds.has(prev.id) && (prev.accessible || !prev.missingOnDisk)) {
+        missingTracks.push({
+          ...prev,
+          accessible: false,
+          missingOnDisk: true,
+          lastVerifiedAt: Date.now(),
+        });
+      }
+    }
+    if (missingTracks.length > 0) {
+      await safeBulkPutTracks(missingTracks);
+    }
+  }
+
+  const totalFolderTracks = await db.tracks.where('folderId').equals(folderId).count();
+  const folder: LinkedFolder = {
+    id: folderId,
+    name: folderName,
+    role,
+    sourceType: 'fs-access',
+    windowsBasePath: normBase,
+    pathConfirmed: true,
+    trackCount: totalFolderTracks,
+    lastScannedAt: Date.now(),
+  };
+  await db.folders.put(folder);
+
+  if (existingFolderId && !signal.aborted) {
+    await reconcilePlaylistsAfterFolderReconnect(folderId);
+  }
+
+  const summary: ScanProgress = {
+    phase: signal.aborted ? 'cancelled' : 'done',
+    totalDiscovered: scannedEntries.length,
+    processed,
+    added,
+    updated,
+    skippedUnchanged,
+    currentFile: signal.aborted ? 'Cancelado' : 'Completado',
+  };
+
+  await addActivityLog(
+    'scan',
+    signal.aborted ? 'warning' : 'success',
+    `${isSpotFolder ? 'Carpeta de Spots' : 'Carpeta'} "${folderName}" vinculada en Windows`,
+    `Ruta permanente: ${normBase} · Nuevas: ${added} · Actualizadas: ${updated} · Sin cambios: ${skippedUnchanged}`
+  );
+
+  onProgress(summary);
+  return { folder, summary };
+}
+
 export async function scanFilesFromInput(
   fileList: FileList | File[],
   role: 'music' | 'spots',
@@ -332,7 +620,11 @@ async function processDiscoveredFiles(
   onProgress: (p: ScanProgress) => void,
   isExplicitReconnect = false
 ): Promise<{ folder: LinkedFolder; summary: ScanProgress }> {
-  const existingTracks = await db.tracks.where('folderId').equals(folderId).toArray();
+  const [existingTracks, settings] = await Promise.all([
+    db.tracks.where('folderId').equals(folderId).toArray(),
+    getSettings(),
+  ]);
+  const voiceOverrides = settings.artistVoices || {};
   const existingById = new Map<string, TrackRecord>(existingTracks.map((t) => [t.id, t]));
   const existingFolder = await db.folders.get(folderId);
 
@@ -454,9 +746,26 @@ async function processDiscoveredFiles(
             parsed.bpmConfidence = existing.bpmConfidence ?? 100;
             parsed.origins.bpm = 'MANUAL';
           }
+          if (existing.preference) parsed.preference = existing.preference;
+          if (existing.voiceEstimated === false) {
+            parsed.voiceType = existing.voiceType ?? null;
+            parsed.voiceEstimated = false;
+          }
           updated++;
         } else {
           added++;
+        }
+
+        if (!isSpotFolder && parsed.voiceEstimated !== false) {
+          const vg = estimateArtistVoice(parsed.artist, voiceOverrides);
+          parsed.voiceType = vg.voiceType;
+          parsed.voiceEstimated = vg.estimated;
+        } else if (!isSpotFolder) {
+          const normArt = normalizeText(parsed.artist);
+          if (normArt && Object.prototype.hasOwnProperty.call(voiceOverrides, normArt)) {
+            parsed.voiceType = voiceOverrides[normArt] ?? null;
+            parsed.voiceEstimated = false;
+          }
         }
 
         batchToPut.push(parsed);
@@ -655,8 +964,39 @@ export async function verifyAndRelinkFolder(folderId: string): Promise<{
   reauthorized: boolean;
   needsSessionRelink?: boolean;
 }> {
+  const folder = await db.folders.get(folderId);
   const handleRec = await db.folderHandles.get(folderId);
   const tracks = await db.tracks.where('folderId').equals(folderId).toArray();
+
+  if (isElectronRuntime() && folder && !isFolderPathPendingConfirmation(folder)) {
+    await registerElectronMusicFolder(folder.id, folder.windowsBasePath, folder.name, folder.role);
+    const check = await checkElectronFilesExist(
+      folder.windowsBasePath,
+      tracks.map((t) => t.relativePath)
+    );
+    if (check.ok) {
+      let verified = 0;
+      let inaccessible = 0;
+      const updates: TrackRecord[] = [];
+      const now = Date.now();
+      for (const t of tracks) {
+        const exists = check.rootExists && Boolean(check.results[t.relativePath]);
+        if (exists) {
+          verified++;
+          if (!t.accessible || t.missingOnDisk) {
+            updates.push({ ...t, accessible: true, missingOnDisk: false, lastVerifiedAt: now });
+          }
+        } else {
+          inaccessible++;
+          if (t.accessible || !t.missingOnDisk) {
+            updates.push({ ...t, accessible: false, missingOnDisk: true, lastVerifiedAt: now });
+          }
+        }
+      }
+      if (updates.length > 0) await safeBulkPutTracks(updates);
+      return { verified, inaccessible, reauthorized: true, needsSessionRelink: false };
+    }
+  }
 
   if (handleRec?.handle) {
     const handle = handleRec.handle as FileSystemDirectoryHandle & {
@@ -924,6 +1264,71 @@ export async function verifyPlaylistFilesOnDisk(
             missingOnDisk: true,
             lastVerifiedAt: now,
           });
+        }
+      }
+    } else if (isElectronRuntime() && !isFolderPathPendingConfirmation(folder)) {
+      await registerElectronMusicFolder(folder.id, folder.windowsBasePath, folder.name, folder.role);
+      const check = await checkElectronFilesExist(
+        folder.windowsBasePath,
+        entries.map((e) => e.relativePath)
+      );
+      if (check.ok) {
+        if (!check.rootExists) {
+          status = 'folder-moved';
+          for (const entry of entries) {
+            fMissing++;
+            const miss: MissingTrackDetail = {
+              trackId: entry.trackId,
+              folderId,
+              title: entry.title,
+              artist: entry.artist,
+              relativePath: entry.relativePath,
+            };
+            fMissingFiles.push(miss);
+            missingTracks.push(miss);
+            if (entry.catalogTrack && (entry.catalogTrack.accessible || !entry.catalogTrack.missingOnDisk)) {
+              trackUpdates.push({
+                ...entry.catalogTrack,
+                accessible: false,
+                missingOnDisk: true,
+                lastVerifiedAt: now,
+              });
+            }
+          }
+        } else {
+          for (const entry of entries) {
+            if (check.results[entry.relativePath]) {
+              fVerified++;
+              if (entry.catalogTrack && (!entry.catalogTrack.accessible || entry.catalogTrack.missingOnDisk)) {
+                trackUpdates.push({
+                  ...entry.catalogTrack,
+                  accessible: true,
+                  missingOnDisk: false,
+                  lastVerifiedAt: now,
+                });
+              }
+            } else {
+              fMissing++;
+              const miss: MissingTrackDetail = {
+                trackId: entry.trackId,
+                folderId,
+                title: entry.title,
+                artist: entry.artist,
+                relativePath: entry.relativePath,
+              };
+              fMissingFiles.push(miss);
+              missingTracks.push(miss);
+              if (entry.catalogTrack && (entry.catalogTrack.accessible || !entry.catalogTrack.missingOnDisk)) {
+                trackUpdates.push({
+                  ...entry.catalogTrack,
+                  accessible: false,
+                  missingOnDisk: true,
+                  lastVerifiedAt: now,
+                });
+              }
+            }
+          }
+          if (fMissing > 0) status = 'missing-files';
         }
       }
     } else if (dirHandle) {

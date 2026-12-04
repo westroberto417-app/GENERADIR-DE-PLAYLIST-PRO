@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { db } from '../db/database';
 import { useStudio } from '../context/StudioContext';
+import { isElectronRuntime, registerElectronMusicFolder } from '../services/electronNativeDisk';
 import {
   supportsFileSystemAccess,
   type FolderDiskVerification,
@@ -52,7 +53,7 @@ export const FolderReconnectModal: React.FC<FolderReconnectModalProps> = ({
   const handleReconnectFolder = async (folder: FolderDiskVerification) => {
     setReconnectingId(folder.folderId);
     try {
-      if (supportsFileSystemAccess()) {
+      if (isElectronRuntime() || supportsFileSystemAccess()) {
         const res = await importFolderViaPicker(folder.role, folder.folderId, () => {
           setTargetReconnectFolder(folder);
           folderInputRef.current?.click();
@@ -80,6 +81,9 @@ export const FolderReconnectModal: React.FC<FolderReconnectModalProps> = ({
       windowsBasePath: norm,
       pathConfirmed: true,
     });
+    if (isElectronRuntime()) {
+      await registerElectronMusicFolder(folder.folderId, norm, folder.folderName, folder.role);
+    }
     await refreshAll();
     showToast('success', `Ruta en disco actualizada para "${folder.folderName}".`);
     await onReverify();

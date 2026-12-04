@@ -19,7 +19,9 @@ import {
 import { db, sessionFileRegistry } from '../db/database';
 import { useStudio } from '../context/StudioContext';
 import { audioAnalyzer, getMaxDspConcurrency, trackNeedsAudioDecode } from '../services/audioAnalyzer';
+import { isElectronRuntime } from '../services/electronNativeDisk';
 import { supportsFileSystemAccess } from '../services/fileAccessService';
+import { isFolderPathPendingConfirmation } from '../services/radioboss';
 import type { AnalysisMode, DataOrigin, TrackRecord } from '../types/studio';
 
 function OriginTag({ label }: { label: DataOrigin }) {
@@ -39,6 +41,7 @@ function OriginTag({ label }: { label: DataOrigin }) {
 export const AnalyzerModule: React.FC = () => {
   const {
     tracks,
+    folders,
     settings,
     updateSettings,
     analysisProgress,
@@ -80,12 +83,25 @@ export const AnalyzerModule: React.FC = () => {
     () => musicTracks.filter((t) => t.analysisStatus === 'error'),
     [musicTracks]
   );
+  const electronReadyFolderIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!isElectronRuntime()) return ids;
+    for (const f of folders) {
+      if (!isFolderPathPendingConfirmation(f)) {
+        ids.add(f.id);
+      }
+    }
+    return ids;
+  }, [folders]);
   const missingSessionFilesCount = useMemo(
     () =>
       musicTracks.filter(
-        (t) => trackNeedsAudioDecode(t, analysisMode) && !sessionFileRegistry.has(t.id)
+        (t) =>
+          trackNeedsAudioDecode(t, analysisMode) &&
+          !sessionFileRegistry.has(t.id) &&
+          !electronReadyFolderIds.has(t.folderId)
       ).length,
-    [musicTracks, analysisMode]
+    [musicTracks, analysisMode, electronReadyFolderIds]
   );
 
   const visibleTracks = useMemo(() => {
@@ -201,7 +217,7 @@ export const AnalyzerModule: React.FC = () => {
           <button
             type="button"
             onClick={() =>
-              supportsFileSystemAccess()
+              isElectronRuntime() || supportsFileSystemAccess()
                 ? importFolderViaPicker('music', null, () => relinkInputRef.current?.click())
                 : relinkInputRef.current?.click()
             }

@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -17,26 +18,35 @@ import {
 } from 'lucide-react';
 import { addActivityLog, db } from '../db/database';
 import { useStudio } from '../context/StudioContext';
+import { isElectronRuntime } from '../services/electronNativeDisk';
 import {
   supportsFileSystemAccess,
   verifyAllFoldersAccessibility,
 } from '../services/fileAccessService';
 import { computeDuplicateKey, deriveDecade } from '../services/metadataParser';
-import type { TrackRecord } from '../types/studio';
+import {
+  cycleVoiceType,
+  formatVoiceIcon,
+  formatVoiceLabel,
+} from '../services/voiceAndGenreInference';
+import type { TrackPreference, TrackRecord, VoiceType } from '../types/studio';
 import { formatDuration, formatFileSize } from '../utils/formatters';
 import { ConfirmDialog } from './ConfirmDialog';
 import { FolderDiskPathEditor } from './FolderDiskPathEditor';
 
 type SortField =
+  | 'preference'
   | 'trackNumber'
   | 'title'
   | 'artist'
+  | 'voice'
   | 'album'
   | 'genre'
   | 'year'
   | 'duration'
   | 'bpm'
   | 'intensity'
+  | 'brightness'
   | 'extension'
   | 'size';
 
@@ -46,6 +56,8 @@ export const LibraryModule: React.FC = () => {
   const {
     tracks,
     folders,
+    settings,
+    updateSettings,
     scanProgress,
     importFolderViaPicker,
     importFilesViaInput,
@@ -56,6 +68,9 @@ export const LibraryModule: React.FC = () => {
     startBackgroundPendingAnalysis,
     setActiveModule,
     setPendingGeneratorTrackIds,
+    setArtistVoiceOverride,
+    setTrackPreference,
+    deduceMissingGenresNow,
   } = useStudio();
 
   const dirInputRef = useRef<HTMLInputElement>(null);
@@ -67,16 +82,21 @@ export const LibraryModule: React.FC = () => {
   const [genreFilter, setGenreFilter] = useState('');
   const [artistFilter, setArtistFilter] = useState('');
   const [decadeFilter, setDecadeFilter] = useState('');
+  const [voiceFilter, setVoiceFilter] = useState<'' | VoiceType | 'none'>('');
+  const [prefFilter, setPrefFilter] = useState<'' | TrackPreference>('');
   const [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('all');
   const [onlyDuplicates, setOnlyDuplicates] = useState(false);
   const [onlyIncomplete, setOnlyIncomplete] = useState(false);
   const [onlyInaccessible, setOnlyInaccessible] = useState(false);
   const [showSpots, setShowSpots] = useState(false);
+  const [showGenreWeights, setShowGenreWeights] = useState(false);
 
   const [sortField, setSortField] = useState<SortField>('artist');
   const [sortAsc, setSortAsc] = useState(true);
   const [showColumnsMenu, setShowColumnsMenu] = useState(false);
   const [visibleCols, setVisibleCols] = useState({
+    preference: true,
+    voice: true,
     trackNumber: true,
     album: true,
     genre: true,
@@ -84,6 +104,7 @@ export const LibraryModule: React.FC = () => {
     duration: true,
     bpm: true,
     intensity: true,
+    brightness: false,
     extension: false,
     size: false,
   });
@@ -165,6 +186,15 @@ export const LibraryModule: React.FC = () => {
       if (genreFilter && t.genre !== genreFilter) return false;
       if (artistFilter && t.artist !== artistFilter) return false;
       if (decadeFilter && t.decade !== decadeFilter) return false;
+      if (voiceFilter === 'none') {
+        if (t.voiceType) return false;
+      } else if (voiceFilter && t.voiceType !== voiceFilter) {
+        return false;
+      }
+      if (prefFilter) {
+        const p = t.preference || 'normal';
+        if (p !== prefFilter) return false;
+      }
       if (durationFilter === 'short' && t.duration >= 180) return false;
       if (durationFilter === 'medium' && (t.duration < 180 || t.duration > 300)) return false;
       if (durationFilter === 'long' && t.duration <= 300) return false;
@@ -187,7 +217,11 @@ export const LibraryModule: React.FC = () => {
 
     list.sort((a, b) => {
       let cmp = 0;
+      const prefRank = (p?: TrackPreference) => (p === 'favorite' ? 0 : p === 'never' ? 2 : 1);
       switch (sortField) {
+        case 'preference':
+          cmp = prefRank(a.preference) - prefRank(b.preference);
+          break;
         case 'trackNumber':
           cmp = (a.trackNumber ?? 999) - (b.trackNumber ?? 999);
           break;
@@ -196,6 +230,9 @@ export const LibraryModule: React.FC = () => {
           break;
         case 'artist':
           cmp = a.artist.localeCompare(b.artist);
+          break;
+        case 'voice':
+          cmp = (a.voiceType || 'zzz').localeCompare(b.voiceType || 'zzz');
           break;
         case 'album':
           cmp = a.album.localeCompare(b.album);
@@ -215,6 +252,9 @@ export const LibraryModule: React.FC = () => {
         case 'intensity':
           cmp = (a.energyScore ?? 0) - (b.energyScore ?? 0);
           break;
+        case 'brightness':
+          cmp = (a.brightness ?? 0) - (b.brightness ?? 0);
+          break;
         case 'extension':
           cmp = a.extension.localeCompare(b.extension);
           break;
@@ -233,6 +273,8 @@ export const LibraryModule: React.FC = () => {
     genreFilter,
     artistFilter,
     decadeFilter,
+    voiceFilter,
+    prefFilter,
     durationFilter,
     onlyDuplicates,
     onlyIncomplete,
@@ -439,6 +481,8 @@ export const LibraryModule: React.FC = () => {
   );
 
   const colLabels: Record<keyof typeof visibleCols, string> = {
+    preference: 'Pref (★/🚫)',
+    voice: 'Voz (♀/♂/👥)',
     trackNumber: 'N° Pista',
     album: 'Álbum',
     genre: 'Género',
@@ -446,9 +490,59 @@ export const LibraryModule: React.FC = () => {
     duration: 'Duración',
     bpm: 'BPM',
     intensity: 'Intensidad',
+    brightness: 'Brillo (%)',
     extension: 'Formato',
     size: 'Tamaño',
   };
+
+  const handleCycleTrackPref = async (e: React.MouseEvent, track: TrackRecord) => {
+    e.stopPropagation();
+    const curr: TrackPreference = track.preference || 'normal';
+    const next: TrackPreference =
+      curr === 'normal' ? 'favorite' : curr === 'favorite' ? 'never' : 'normal';
+    await setTrackPreference(track.id, next);
+    showToast(
+      'info',
+      next === 'favorite'
+        ? `★ "${track.title}" marcada como Favorita (saldrá más seguido).`
+        : next === 'never'
+        ? `🚫 "${track.title}" excluida de las listas automáticas.`
+        : `"${track.title}" volvió a rotación normal.`
+    );
+  };
+
+  const handleCycleTrackVoice = async (e: React.MouseEvent, track: TrackRecord) => {
+    e.stopPropagation();
+    const next = cycleVoiceType(track.voiceType);
+    const updatedCount = await setArtistVoiceOverride(track.artist, next);
+    showToast(
+      'success',
+      `Voz de "${track.artist}" → ${formatVoiceLabel(next, false)} (${updatedCount} tema(s) actualizados y guardados).`
+    );
+  };
+
+  const handleBulkPreference = async (pref: TrackPreference) => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    const now = Date.now();
+    await Promise.all(ids.map((id) => db.tracks.update(id, { preference: pref, updatedAt: now })));
+    await refreshAll();
+    showToast(
+      'success',
+      `${ids.length} tema(s) marcados como ${
+        pref === 'favorite' ? '★ Favoritos' : pref === 'never' ? '🚫 Nunca' : 'Normal'
+      }.`
+    );
+  };
+
+  const genreCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const t of tracks) {
+      if (t.isSpotFolder) continue;
+      map.set(t.genre, (map.get(t.genre) || 0) + 1);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
+  }, [tracks]);
 
   return (
     <div className="space-y-4">
@@ -500,7 +594,7 @@ export const LibraryModule: React.FC = () => {
           <button
             type="button"
             onClick={() =>
-              supportsFileSystemAccess()
+              isElectronRuntime() || supportsFileSystemAccess()
                 ? importFolderViaPicker('music', null, () => dirInputRef.current?.click())
                 : dirInputRef.current?.click()
             }
@@ -512,7 +606,7 @@ export const LibraryModule: React.FC = () => {
           <button
             type="button"
             onClick={() =>
-              supportsFileSystemAccess()
+              isElectronRuntime() || supportsFileSystemAccess()
                 ? importFolderViaPicker('spots', null, () => spotInputRef.current?.click())
                 : spotInputRef.current?.click()
             }
@@ -541,6 +635,28 @@ export const LibraryModule: React.FC = () => {
           >
             <Sparkles className="w-3.5 h-3.5 text-violet-400" />
             Analizar pendientes (2º plano)
+          </button>
+          <button
+            type="button"
+            onClick={() => void deduceMissingGenresNow()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 cursor-pointer"
+            title="Deduce el género de temas sin etiqueta por su similitud acústica (BPM, energía y brillo)"
+          >
+            <Wand2 className="w-3.5 h-3.5 text-cyan-400" />
+            Deducir géneros IA
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowGenreWeights((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium cursor-pointer transition-colors ${
+              showGenreWeights
+                ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
+                : 'border-slate-700 bg-slate-800/70 text-slate-200 hover:bg-slate-800'
+            }`}
+            title="Configura el peso de 0 a 5 para cada género (0 lo excluye)"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-400" />
+            Pesos géneros (0–5)
           </button>
           <button
             type="button"
@@ -601,6 +717,79 @@ export const LibraryModule: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Collapsible Genre Weights Panel (0..5) */}
+      {showGenreWeights && (
+        <div className="rounded-xl border border-emerald-500/30 bg-[#101726] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">
+                Pesos por género musical (0 = Excluido · 3 = Normal · 5 = Alta prioridad)
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                El musicalizador inteligente equilibra las listas según estos pesos guardados automáticamente.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void updateSettings({ genreWeights: {} })}
+              className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
+            >
+              Restablecer todos a 3
+            </button>
+          </div>
+          {genreCounts.length === 0 ? (
+            <p className="text-xs text-slate-500">Importa música para configurar los pesos por género.</p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2 max-h-60 overflow-y-auto pr-1">
+              {genreCounts.map(([gName, count]) => {
+                const weight = settings.genreWeights?.[gName] ?? 3;
+                return (
+                  <div
+                    key={gName}
+                    className={`rounded-lg border px-2.5 py-2 flex items-center justify-between gap-2 text-xs ${
+                      weight === 0
+                        ? 'border-rose-500/40 bg-rose-500/10'
+                        : weight >= 4
+                        ? 'border-emerald-500/40 bg-emerald-500/10'
+                        : 'border-slate-800 bg-[#090d16]'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="font-medium text-slate-200 truncate">{gName}</p>
+                      <p className="text-[10px] font-mono text-slate-500">{count} pistas</p>
+                    </div>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      {[0, 1, 2, 3, 4, 5].map((lvl) => (
+                        <button
+                          key={lvl}
+                          type="button"
+                          onClick={() => {
+                            const next = { ...(settings.genreWeights || {}), [gName]: lvl };
+                            void updateSettings({ genreWeights: next });
+                          }}
+                          className={`w-5 h-5 rounded text-[10px] font-mono font-semibold cursor-pointer transition-colors ${
+                            weight === lvl
+                              ? lvl === 0
+                                ? 'bg-rose-500 text-white'
+                                : lvl >= 4
+                                ? 'bg-emerald-500 text-slate-950'
+                                : 'bg-cyan-500 text-slate-950'
+                              : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
+                          }`}
+                          title={lvl === 0 ? 'Excluir género' : `Peso ${lvl}`}
+                        >
+                          {lvl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Folder Disk Paths Banner */}
       {folders.length > 0 && (
@@ -708,7 +897,7 @@ export const LibraryModule: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <select
               value={artistFilter}
               onChange={(e) => setArtistFilter(e.target.value)}
@@ -720,6 +909,29 @@ export const LibraryModule: React.FC = () => {
                   {a}
                 </option>
               ))}
+            </select>
+
+            <select
+              value={voiceFilter}
+              onChange={(e) => setVoiceFilter(e.target.value as '' | VoiceType | 'none')}
+              className="rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-1.5 text-xs text-slate-300"
+            >
+              <option value="">Todas las voces</option>
+              <option value="female">♀ Femenina</option>
+              <option value="male">♂ Masculina</option>
+              <option value="group">👥 Grupo / Dúo</option>
+              <option value="none">— Sin dato</option>
+            </select>
+
+            <select
+              value={prefFilter}
+              onChange={(e) => setPrefFilter(e.target.value as '' | TrackPreference)}
+              className="rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-1.5 text-xs text-slate-300"
+            >
+              <option value="">Todas las pref.</option>
+              <option value="favorite">★ Favoritos</option>
+              <option value="normal">· Rotación normal</option>
+              <option value="never">🚫 Nunca (Excluidos)</option>
             </select>
 
             <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
@@ -821,7 +1033,7 @@ export const LibraryModule: React.FC = () => {
 
       {/* Virtualized Table */}
       <div className="rounded-xl border border-slate-800/80 bg-[#101726] overflow-x-auto">
-        <div className="min-w-[820px] md:min-w-0">
+        <div className="min-w-[960px] md:min-w-0">
           <div className="hidden md:flex items-center gap-3 px-4 py-2.5 border-b border-slate-800 bg-[#0c1220] text-xs font-semibold text-slate-400">
             <button
               type="button"
@@ -838,6 +1050,16 @@ export const LibraryModule: React.FC = () => {
                 <Square className="w-4 h-4" />
               )}
             </button>
+            {visibleCols.preference && (
+              <button
+                type="button"
+                onClick={() => handleSort('preference')}
+                className="w-10 text-center hover:text-slate-200 shrink-0 cursor-pointer"
+                title="Clic en cada fila para alternar ★ Favorito / 🚫 Nunca"
+              >
+                Pref {sortField === 'preference' ? (sortAsc ? '↑' : '↓') : ''}
+              </button>
+            )}
             {visibleCols.trackNumber && (
               <button
                 type="button"
@@ -861,6 +1083,16 @@ export const LibraryModule: React.FC = () => {
             >
               Artista {sortField === 'artist' ? (sortAsc ? '↑' : '↓') : ''}
             </button>
+            {visibleCols.voice && (
+              <button
+                type="button"
+                onClick={() => handleSort('voice')}
+                className="w-14 text-center hover:text-slate-200 shrink-0 cursor-pointer"
+                title="Tipo de voz (clic en la celda para corregir para todo el artista)"
+              >
+                Voz {sortField === 'voice' ? (sortAsc ? '↑' : '↓') : ''}
+              </button>
+            )}
             {visibleCols.album && (
               <button
                 type="button"
@@ -913,6 +1145,15 @@ export const LibraryModule: React.FC = () => {
                 className="w-20 text-right hover:text-slate-200 cursor-pointer"
               >
                 Intensidad {sortField === 'intensity' ? (sortAsc ? '↑' : '↓') : ''}
+              </button>
+            )}
+            {visibleCols.brightness && (
+              <button
+                type="button"
+                onClick={() => handleSort('brightness')}
+                className="w-14 text-right hover:text-slate-200 cursor-pointer"
+              >
+                Brillo {sortField === 'brightness' ? (sortAsc ? '↑' : '↓') : ''}
               </button>
             )}
             {visibleCols.extension && (
@@ -983,6 +1224,29 @@ export const LibraryModule: React.FC = () => {
                         )}
                       </button>
 
+                      {visibleCols.preference && (
+                        <button
+                          type="button"
+                          onClick={(e) => void handleCycleTrackPref(e, track)}
+                          className="hidden md:flex w-10 items-center justify-center shrink-0 rounded py-1 hover:bg-slate-800/80 cursor-pointer"
+                          title={
+                            track.preference === 'favorite'
+                              ? '★ Favorita (salen más). Clic para marcar Nunca.'
+                              : track.preference === 'never'
+                              ? '🚫 Nunca (excluida). Clic para volver a normal.'
+                              : 'Rotación normal. Clic para marcar ★ Favorita.'
+                          }
+                        >
+                          {track.preference === 'favorite' ? (
+                            <span className="text-amber-400 text-sm">★</span>
+                          ) : track.preference === 'never' ? (
+                            <span className="text-rose-400 text-xs">🚫</span>
+                          ) : (
+                            <span className="text-slate-600 text-xs">·</span>
+                          )}
+                        </button>
+                      )}
+
                       {visibleCols.trackNumber && (
                         <div className="hidden md:block w-10 text-right font-mono tabular-nums text-slate-500 shrink-0">
                           {track.trackNumber ?? '—'}
@@ -999,7 +1263,13 @@ export const LibraryModule: React.FC = () => {
                           {!track.accessible && (
                             <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                           )}
-                          <span className="font-medium text-slate-100 truncate">
+                          <span
+                            className={`font-medium truncate ${
+                              track.preference === 'never'
+                                ? 'text-rose-300/70 line-through'
+                                : 'text-slate-100'
+                            }`}
+                          >
                             {track.title}
                           </span>
                           {isDup && (
@@ -1017,6 +1287,35 @@ export const LibraryModule: React.FC = () => {
                         {track.artist}
                       </div>
 
+                      {visibleCols.voice && (
+                        <button
+                          type="button"
+                          onClick={(e) => void handleCycleTrackVoice(e, track)}
+                          className="hidden md:flex w-14 items-center justify-center gap-0.5 shrink-0 rounded py-1 hover:bg-slate-800/80 cursor-pointer text-xs"
+                          title={`${formatVoiceLabel(
+                            track.voiceType,
+                            track.voiceEstimated
+                          )}. Clic para corregir para todos los temas de "${track.artist}".`}
+                        >
+                          {track.voiceEstimated && track.voiceType && (
+                            <span className="text-[10px] text-slate-500">≈</span>
+                          )}
+                          <span
+                            className={
+                              track.voiceType === 'female'
+                                ? 'text-pink-300'
+                                : track.voiceType === 'male'
+                                ? 'text-sky-300'
+                                : track.voiceType === 'group'
+                                ? 'text-emerald-300'
+                                : 'text-slate-600'
+                            }
+                          >
+                            {formatVoiceIcon(track.voiceType)}
+                          </span>
+                        </button>
+                      )}
+
                       {visibleCols.album && (
                         <div className="hidden md:block flex-1 truncate text-slate-400">
                           {track.album}
@@ -1024,8 +1323,17 @@ export const LibraryModule: React.FC = () => {
                       )}
 
                       {visibleCols.genre && (
-                        <div className="hidden md:block w-28 truncate text-slate-400">
-                          {track.genre}
+                        <div
+                          className={`hidden md:block w-28 truncate ${
+                            track.genreEstimated ? 'text-cyan-300/90 italic' : 'text-slate-400'
+                          }`}
+                          title={
+                            track.genreEstimated
+                              ? `Género deducido por similitud acústica: ${track.genre}`
+                              : track.genre
+                          }
+                        >
+                          {track.genreEstimated ? `≈ ${track.genre}` : track.genre}
                         </div>
                       )}
 
@@ -1054,6 +1362,12 @@ export const LibraryModule: React.FC = () => {
                           ) : (
                             <span className="text-slate-600">Pend.</span>
                           )}
+                        </div>
+                      )}
+
+                      {visibleCols.brightness && (
+                        <div className="hidden md:block w-14 text-right font-mono tabular-nums text-amber-300">
+                          {typeof track.brightness === 'number' ? `${track.brightness}%` : '—'}
                         </div>
                       )}
 
@@ -1139,6 +1453,40 @@ export const LibraryModule: React.FC = () => {
               Editar metadatos en catálogo
             </button>
           )}
+          <div className="my-1 border-t border-slate-800" />
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null);
+              void handleBulkPreference('favorite');
+            }}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-amber-300 hover:bg-slate-800 text-left cursor-pointer"
+          >
+            <span className="w-4 text-center">★</span>
+            Marcar como Favoritas (salen más)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null);
+              void handleBulkPreference('never');
+            }}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-rose-300 hover:bg-slate-800 text-left cursor-pointer"
+          >
+            <span className="w-4 text-center">🚫</span>
+            Marcar como Nunca (excluir)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null);
+              void handleBulkPreference('normal');
+            }}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-slate-300 hover:bg-slate-800 text-left cursor-pointer"
+          >
+            <span className="w-4 text-center">·</span>
+            Rotación normal
+          </button>
           <div className="my-1 border-t border-slate-800" />
           <button
             type="button"
