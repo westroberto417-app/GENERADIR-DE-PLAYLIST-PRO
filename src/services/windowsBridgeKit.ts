@@ -358,6 +358,197 @@ def song_signature(track: Dict[str, Any]) -> str:
     return str(track.get("duplicateKey") or track.get("id") or "")
 
 
+IGNORED_ARTISTS = {
+    "",
+    "desconocido",
+    "unknown",
+    "unknown artist",
+    "varios",
+    "varios artistas",
+    "various",
+    "various artists",
+    "va",
+    "sin artista",
+    "-",
+}
+ARTIST_STOP_WORDS = {"the", "los", "las", "el", "la", "dj", "mc"}
+
+GENERIC_EMPTY_ALBUMS = {
+    "",
+    "sin album",
+    "desconocido",
+    "unknown",
+    "unknown album",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "single",
+    "sencillo",
+    "varios",
+    "varios artistas",
+    "various",
+    "various artists",
+    "variado",
+    "compilado",
+    "compilacion",
+    "recopilacion",
+    "sin titulo",
+    "untitled",
+    "music",
+    "musica",
+    "mp3",
+    "audio",
+    "hits",
+    "exitos",
+    "track",
+    "tracks",
+    "-",
+    ".",
+}
+
+MULTI_ARTIST_GENERIC_ALBUMS = {
+    "greatest hits",
+    "exitos",
+    "grandes exitos",
+    "mis exitos",
+    "lo mejor",
+    "best of",
+    "the best of",
+    "antologia",
+    "coleccion",
+    "en vivo",
+    "live",
+    "unplugged",
+    "acustico",
+    "gold",
+    "platinum",
+    "essentials",
+    "historia",
+    "remixes",
+    "top hits",
+    "super exitos",
+    "ballads",
+    "baladas",
+    "romanticas",
+    "classics",
+    "clasicos",
+}
+
+GENERIC_BUCKET_FOLDERS = {
+    "",
+    "music",
+    "musica",
+    "mp3",
+    "audio",
+    "tracks",
+    "songs",
+    "canciones",
+    "varios",
+    "variado",
+    "general",
+    "all",
+    "todos",
+    "todo",
+    "hits",
+    "exitos",
+    "mix",
+    "downloads",
+    "descargas",
+    "nueva carpeta",
+    "new folder",
+}
+
+
+def extract_artist_keys(artist: Any) -> List[str]:
+    norm = normalize_text(artist)
+    if not norm or norm in IGNORED_ARTISTS:
+        return []
+    parts = re.split(
+        r"\\s+(?:feat\\.?|ft\\.?|featuring|with|con|vs\\.?|x|y|e)\\s+|\\s*[,;]\\s*|\\s+[&/+]\\s+",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    keys: List[str] = []
+    seen = set()
+    for p in parts:
+        clean = p.strip()
+        if len(clean) >= 2 and clean not in ARTIST_STOP_WORDS and clean not in IGNORED_ARTISTS:
+            if clean not in seen:
+                seen.add(clean)
+                keys.append(clean)
+    return keys if keys else [norm]
+
+
+def clean_album_title(raw_album: Any) -> str:
+    norm = normalize_text(raw_album)
+    if not norm or norm in GENERIC_EMPTY_ALBUMS:
+        return ""
+    stripped = re.sub(
+        r"\\s*[\\(\\[]?\\b(?:cd|disc|disco|vol\\.?|volume|volumen|parte|part)\\s*(?:\\d+|[ivx]{1,4})\\b[\\)\\]]?",
+        " ",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    stripped = re.sub(
+        r"\\s*[\\(\\[]\\s*(?:deluxe|remastered|remasterizado|special edition|edicion especial|bonus tracks?|expanded|anniversary)[^\\)\\]]*[\\)\\]]",
+        " ",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    stripped = re.sub(r"^[\\s\\-–—:]+|[\\s\\-–—:]+$", "", stripped)
+    stripped = re.sub(r"\\s+", " ", stripped).strip()
+    base = stripped if len(stripped) >= 2 else norm
+    return "" if base in GENERIC_EMPTY_ALBUMS else base
+
+
+def build_album_key_resolver(pool: List[Dict[str, Any]]):
+    album_artists: Dict[str, set] = {}
+    for tr in pool:
+        clean = clean_album_title(tr.get("album"))
+        if not clean:
+            continue
+        akeys = extract_artist_keys(tr.get("artist"))
+        primary = akeys[0] if akeys else (normalize_text(tr.get("artist")) or "_")
+        album_artists.setdefault(clean, set()).add(primary)
+
+    bulk_albums = set()
+    if len(pool) >= 25:
+        for clean, aset in album_artists.items():
+            if len(aset) >= 15 and (len(aset) / len(pool)) > 0.35:
+                bulk_albums.add(clean)
+
+    def _resolve(tr: Dict[str, Any]) -> str:
+        clean = clean_album_title(tr.get("album"))
+        if not clean:
+            return ""
+        akeys = extract_artist_keys(tr.get("artist"))
+        primary = akeys[0] if akeys else ""
+        if clean in MULTI_ARTIST_GENERIC_ALBUMS or clean in bulk_albums:
+            return f"artistAlbum:{primary}::{clean}" if primary else f"album:{clean}"
+        return f"album:{clean}"
+
+    return _resolve
+
+
+def get_subfolder_production_key(tr: Dict[str, Any]) -> str:
+    rel = str(tr.get("relativePath") or "").replace("\\\\", "/")
+    parts = [p for p in rel.split("/") if p]
+    if len(parts) < 2:
+        return ""
+    parent_norm = normalize_text(parts[-2])
+    year_str = str(tr.get("year") or "")
+    if (
+        not parent_norm
+        or parent_norm in GENERIC_BUCKET_FOLDERS
+        or parent_norm == normalize_text(tr.get("genre"))
+        or parent_norm == normalize_text(tr.get("decade"))
+        or (year_str and parent_norm == year_str)
+    ):
+        return ""
+    return f"sub:{tr.get('folderId') or ''}::{normalize_text('/'.join(parts[:-1]))}"
+
+
 def generate_playlist_items(
     job: Dict[str, Any],
     tracks: List[Dict[str, Any]],
@@ -374,10 +565,20 @@ def generate_playlist_items(
     anti_hours = int(criteria.get("antiRepeatHours", settings.get("antiRepeatHours", 24)) or 0)
     fallback_oldest = bool(criteria.get("fallbackToOldestOnExhaust", True))
 
+    now_ms = int(time.time() * 1000)
+    recent_artist_used_at: Dict[str, int] = {}
+    artist_cooldown_cutoff = now_ms - 4 * 3600 * 1000
+    for u in usage_history:
+        u_at = int(u.get("usedAt") or 0)
+        if u_at > artist_cooldown_cutoff:
+            for ak in extract_artist_keys(u.get("artistNormalized") or u.get("artist") or ""):
+                if u_at > recent_artist_used_at.get(ak, 0):
+                    recent_artist_used_at[ak] = u_at
+
     last_used_map: Dict[str, int] = {}
     cooldown_fallback: List[Dict[str, Any]] = []
     if respect_anti and anti_hours > 0:
-        cutoff_ms = int((time.time() - anti_hours * 3600) * 1000)
+        cutoff_ms = now_ms - anti_hours * 3600 * 1000
         recent_ids = set()
         for u in usage_history:
             u_at = int(u.get("usedAt") or 0)
@@ -400,14 +601,17 @@ def generate_playlist_items(
     if not combined_pool:
         return [], ["Ninguna cancion cumple los filtros para esta programacion."]
 
+    get_album_key = build_album_key_resolver(combined_pool)
+
     target_type = criteria.get("targetType") or "duration"
     target_count = int(criteria.get("targetCount") or 18)
     target_sec = int(criteria.get("targetDurationMin") or 60) * 60
     target_bytes = max(10, int(criteria.get("targetSizeMb") or 250)) * 1024 * 1024
     enforce_no_repeat_tracks = criteria.get("noRepeatTracks", True) is not False
-    enforce_no_repeat_artists = bool(criteria.get("noRepeatArtists", False))
-    artist_sep = int(criteria.get("artistSeparation", settings.get("artistSeparation", 2)) or 0)
-    album_sep = int(criteria.get("albumSeparation", 1) or 0)
+    enforce_no_repeat_artists = criteria.get("noRepeatArtists", True) is not False
+    enforce_no_repeat_albums = criteria.get("noRepeatAlbums", True) is not False
+    artist_sep = int(criteria.get("artistSeparation", settings.get("artistSeparation", 4)) or 0)
+    album_sep = int(criteria.get("albumSeparation", 4) or 0)
     mode = str(criteria.get("mode") or "Combinado")
     segments = resolve_curve_segments(criteria, settings)
 
@@ -419,7 +623,11 @@ def generate_playlist_items(
     selected_music: List[Dict[str, Any]] = []
     used_ids = set()
     used_sigs = set()
-    used_artists = set()
+    artist_counts: Dict[str, int] = {}
+    artist_last_idx: Dict[str, int] = {}
+    production_counts: Dict[str, int] = {}
+    production_last_idx: Dict[str, int] = {}
+    subfolder_counts: Dict[str, int] = {}
     genre_counts: Dict[str, int] = {}
     current_sec = 0.0
     current_bytes = 0
@@ -454,22 +662,30 @@ def generate_playlist_items(
         return True
 
     def can_use_artist(artist: Any) -> bool:
-        norm = normalize_text(artist)
-        if not norm or norm == "desconocido":
+        keys = extract_artist_keys(artist)
+        if not keys:
             return True
         if enforce_no_repeat_artists:
-            return norm not in used_artists
+            return not any(artist_counts.get(k, 0) > 0 for k in keys)
         if artist_sep <= 0:
             return True
-        return not any(normalize_text(p.get("artist")) == norm for p in selected_music[-artist_sep:])
+        cur_idx = len(selected_music)
+        for k in keys:
+            last_idx = artist_last_idx.get(k)
+            if last_idx is not None and (cur_idx - last_idx) <= artist_sep:
+                return False
+        return True
 
-    def can_use_album(album: Any) -> bool:
+    def can_use_production(tr: Dict[str, Any]) -> bool:
+        akey = get_album_key(tr)
+        if not akey:
+            return True
+        if enforce_no_repeat_albums:
+            return production_counts.get(akey, 0) == 0
         if album_sep <= 0:
             return True
-        norm = normalize_text(album)
-        if not norm or norm in ("sin album", "desconocido"):
-            return True
-        return not any(normalize_text(p.get("album")) == norm for p in selected_music[-album_sep:])
+        last_idx = production_last_idx.get(akey)
+        return last_idx is None or (len(selected_music) - last_idx) > album_sep
 
     max_iter = max(len(combined_pool) * 4, target_count + 50, 200)
     iterations = 0
@@ -479,23 +695,36 @@ def generate_playlist_items(
             break
 
         active_pool = combined_pool if used_cooldown else fresh_shuffled
-        available = [t for t in active_pool if can_use_track(t, False) and can_use_artist(t.get("artist")) and can_use_album(t.get("album"))]
-        if not available and album_sep > 0:
+        available = [
+            t for t in active_pool
+            if can_use_track(t, False) and can_use_artist(t.get("artist")) and can_use_production(t)
+        ]
+        if not available and not enforce_no_repeat_albums and album_sep > 0:
             available = [t for t in active_pool if can_use_track(t, False) and can_use_artist(t.get("artist"))]
 
         if not available and not used_cooldown and cooldown_fallback:
             used_cooldown = True
             available = [
-                t for t in cooldown_fallback if can_use_track(t, False) and can_use_artist(t.get("artist"))
+                t for t in cooldown_fallback
+                if can_use_track(t, False) and can_use_artist(t.get("artist")) and can_use_production(t)
             ]
+            if not available and not enforce_no_repeat_albums and album_sep > 0:
+                available = [
+                    t for t in cooldown_fallback if can_use_track(t, False) and can_use_artist(t.get("artist"))
+                ]
 
         if not available and not enforce_no_repeat_tracks:
             reused = list(combined_pool)
             random.shuffle(reused)
-            available = [t for t in reused if can_use_track(t, True) and can_use_artist(t.get("artist"))]
+            available = [
+                t for t in reused
+                if can_use_track(t, True) and can_use_artist(t.get("artist")) and can_use_production(t)
+            ]
+            if not available and not enforce_no_repeat_albums:
+                available = [t for t in reused if can_use_track(t, True) and can_use_artist(t.get("artist"))]
 
         if not available:
-            if not enforce_no_repeat_artists:
+            if not enforce_no_repeat_artists and not enforce_no_repeat_albums:
                 rem = [t for t in combined_pool if can_use_track(t, False)]
                 if not rem and not enforce_no_repeat_tracks:
                     rem = [t for t in combined_pool if can_use_track(t, True)]
@@ -517,6 +746,8 @@ def generate_playlist_items(
         seg_idx = 0 if progress < 0.2 else 1 if progress < 0.5 else 2 if progress < 0.85 else 3
         target_e = float(segments[seg_idx])
         prev_tr = selected_music[-1] if selected_music else None
+        sel_count = len(selected_music)
+        alt_voices = bool(v_weights.get("alternateVoices", True))
 
         def score_cand(cand: Dict[str, Any]) -> float:
             sc = 0.0
@@ -528,8 +759,53 @@ def generate_playlist_items(
             cv = cand.get("voiceType")
             if cv in ("female", "male", "group"):
                 sc += (int(v_weights.get(cv, 3)) - 3) * 8.0
-                if v_weights.get("alternateVoices", True) and prev_tr and prev_tr.get("voiceType"):
+                if alt_voices and prev_tr and prev_tr.get("voiceType"):
                     sc += 22.0 if cv != prev_tr.get("voiceType") else -20.0
+
+            cand_akeys = extract_artist_keys(cand.get("artist"))
+            max_prior_a = 0
+            min_a_dist = 9999
+            recent_ext = 0
+            for ak in cand_akeys:
+                c = artist_counts.get(ak, 0)
+                if c > max_prior_a:
+                    max_prior_a = c
+                lidx = artist_last_idx.get(ak)
+                if lidx is not None:
+                    min_a_dist = min(min_a_dist, sel_count - lidx)
+                ext = recent_artist_used_at.get(ak, 0)
+                if ext > recent_ext:
+                    recent_ext = ext
+            if max_prior_a > 0:
+                sc -= max_prior_a * 160.0
+                if min_a_dist <= 6:
+                    sc -= (7 - min_a_dist) * 20.0
+            elif cand_akeys:
+                sc += 24.0 if alt_voices else 16.0
+
+            if recent_ext > 0:
+                age_h = max(0.0, (now_ms - recent_ext) / 3600000.0)
+                if age_h < 3.0:
+                    sc -= (1.0 - age_h / 3.0) * 24.0
+
+            cand_album = get_album_key(cand)
+            if cand_album:
+                p_uses = production_counts.get(cand_album, 0)
+                if p_uses > 0:
+                    sc -= p_uses * 145.0
+                    l_aidx = production_last_idx.get(cand_album)
+                    if l_aidx is not None and (sel_count - l_aidx) <= 6:
+                        sc -= (7 - (sel_count - l_aidx)) * 18.0
+                else:
+                    sc += 28.0 if alt_voices else 18.0
+
+            cand_sub = get_subfolder_production_key(cand)
+            if cand_sub:
+                s_uses = subfolder_counts.get(cand_sub, 0)
+                if s_uses > 0:
+                    sc -= min(4, s_uses) * 26.0
+                if prev_tr and get_subfolder_production_key(prev_tr) == cand_sub:
+                    sc -= 36.0
 
             gv = float(intel.get("genreVariety", 65))
             if mode != "Por género" and gv > 0 and selected_music:
@@ -555,14 +831,22 @@ def generate_playlist_items(
         chosen = max(available, key=score_cand)
 
         tid = str(chosen.get("id") or "")
+        chosen_idx = len(selected_music)
         used_ids.add(tid)
         if enforce_no_repeat_tracks:
             used_sigs.add(song_signature(chosen))
             if chosen.get("duplicateKey"):
                 used_sigs.add(f"dup:{chosen['duplicateKey']}")
-        a_norm = normalize_text(chosen.get("artist"))
-        if a_norm and a_norm != "desconocido":
-            used_artists.add(a_norm)
+        for ak in extract_artist_keys(chosen.get("artist")):
+            artist_counts[ak] = artist_counts.get(ak, 0) + 1
+            artist_last_idx[ak] = chosen_idx
+        c_album = get_album_key(chosen)
+        if c_album:
+            production_counts[c_album] = production_counts.get(c_album, 0) + 1
+            production_last_idx[c_album] = chosen_idx
+        c_sub = get_subfolder_production_key(chosen)
+        if c_sub:
+            subfolder_counts[c_sub] = subfolder_counts.get(c_sub, 0) + 1
         g_norm = normalize_text(chosen.get("genre"))
         genre_counts[g_norm] = genre_counts.get(g_norm, 0) + 1
         selected_music.append(chosen)
@@ -689,6 +973,7 @@ def execute_job(job_id: str, reason: str = "scheduled", ref_dt: Optional[dt.date
     new_usage = [
         {
             "trackId": tr.get("id"),
+            "artistNormalized": normalize_text(tr.get("artist")),
             "usedAt": now_ms,
             "playlistName": f"{job.get('name')} (DesktopBridge)",
         }
@@ -1201,95 +1486,112 @@ const ELECTRON_MAIN_B64 = [
   'LCB7IG9rOiBmYWxzZSwgZXJyb3I6ICdBcmNoaXZvIG5vIGVuY29udHJhZG8gZW4gZGlzY28uJyB9KTsKICAgICAgcmV0dXJuOwogICAgfQoKICAgIHRyeSB7',
   'CiAgICAgIGNvbnN0IGV4dCA9IHBhdGguZXh0bmFtZShyZXNvbHZlZFRhcmdldCkudG9Mb3dlckNhc2UoKTsKICAgICAgaWYgKCFBVURJT19FWFRFTlNJT05T',
   'LmhhcyhleHQpKSB7CiAgICAgICAgc2VuZEpzb24ocmVzLCA0MDMsIHsgb2s6IGZhbHNlLCBlcnJvcjogJ0V4dGVuc2nDs24gbm8gcGVybWl0aWRhLicgfSk7',
-  'CiAgICAgICAgcmV0dXJuOwogICAgICB9CiAgICAgIGNvbnN0IHN0ID0gZnMuc3RhdFN5bmMocmVzb2x2ZWRUYXJnZXQpOwogICAgICBjb25zdCBidWYgPSBm',
-  'cy5yZWFkRmlsZVN5bmMocmVzb2x2ZWRUYXJnZXQpOwogICAgICByZXMud3JpdGVIZWFkKDIwMCwgewogICAgICAgICdDb250ZW50LVR5cGUnOiAnYXBwbGlj',
-  'YXRpb24vb2N0ZXQtc3RyZWFtJywKICAgICAgICAnQ29udGVudC1MZW5ndGgnOiBidWYubGVuZ3RoLAogICAgICAgICdYLUZpbGUtU2l6ZSc6IFN0cmluZyhz',
-  'dC5zaXplKSwKICAgICAgICAnWC1GaWxlLU10aW1lJzogU3RyaW5nKE1hdGgucm91bmQoc3QubXRpbWVNcykpLAogICAgICAgICdDYWNoZS1Db250cm9sJzog',
-  'J25vLXN0b3JlJywKICAgICAgfSk7CiAgICAgIHJlcy5lbmQoYnVmKTsKICAgIH0gY2F0Y2ggKGVycikgewogICAgICBzZW5kSnNvbihyZXMsIDUwMCwgewog',
-  'ICAgICAgIG9rOiBmYWxzZSwKICAgICAgICBlcnJvcjogZXJyICYmIGVyci5tZXNzYWdlID8gZXJyLm1lc3NhZ2UgOiAnRXJyb3IgbGV5ZW5kbyBhcmNoaXZv',
-  'IGRlIGF1ZGlvLicsCiAgICAgIH0pOwogICAgfQogICAgcmV0dXJuOwogIH0KCiAgaWYgKHBhdGhuYW1lID09PSAnL19fZWxlY3Ryb24tZGlzay93cml0ZS1m',
-  'aWxlJyAmJiByZXEubWV0aG9kID09PSAnUE9TVCcpIHsKICAgIGNvbnN0IGJvZHkgPSBhd2FpdCByZWFkSnNvbkJvZHkocmVxKTsKICAgIGNvbnN0IGNmZyA9',
-  'IHJlYWREaXNrQ29uZmlnKCk7CiAgICBjb25zdCB0YXNrSWQgPSB0eXBlb2YgYm9keS50YXNrSWQgPT09ICdzdHJpbmcnID8gYm9keS50YXNrSWQudHJpbSgp',
-  'IDogJyc7CiAgICBjb25zdCByZXF1ZXN0ZWREaXIgPSB0eXBlb2YgYm9keS50YXJnZXREaXIgPT09ICdzdHJpbmcnID8gYm9keS50YXJnZXREaXIudHJpbSgp',
-  'IDogJyc7CiAgICBjb25zdCBjdXN0b21EaXIgPSB0YXNrSWQgJiYgY2ZnLmN1c3RvbU91dHB1dERpcnNbdGFza0lkXSA/IGNmZy5jdXN0b21PdXRwdXREaXJz',
-  'W3Rhc2tJZF0gOiAnJzsKICAgIGNvbnN0IHRhcmdldERpciA9IHJlcXVlc3RlZERpciB8fCBjdXN0b21EaXIgfHwgY2ZnLm91dHB1dERpcjsKICAgIGNvbnN0',
-  'IHJhd05hbWUgPSB0eXBlb2YgYm9keS5maWxlTmFtZSA9PT0gJ3N0cmluZycgPyBib2R5LmZpbGVOYW1lLnRyaW0oKSA6ICcnOwogICAgY29uc3Qgc2FmZU5h',
-  'bWUgPSBwYXRoLmJhc2VuYW1lKHJhd05hbWUpOwogICAgY29uc3QgY29udGVudCA9IHR5cGVvZiBib2R5LmNvbnRlbnQgPT09ICdzdHJpbmcnID8gYm9keS5j',
-  'b250ZW50IDogJyc7CgogICAgaWYgKCF0YXJnZXREaXIpIHsKICAgICAgc2VuZEpzb24ocmVzLCA0MDAsIHsgb2s6IGZhbHNlLCBjb2RlOiAnTk9fRk9MREVS',
-  'JywgZXJyb3I6ICdObyBoYXkgY2FycGV0YSBjb25maWd1cmFkYSBlbiBkaXNjby4nIH0pOwogICAgICByZXR1cm47CiAgICB9CiAgICBpZiAoIXNhZmVOYW1l',
-  'KSB7CiAgICAgIHNlbmRKc29uKHJlcywgNDAwLCB7IG9rOiBmYWxzZSwgZXJyb3I6ICdOb21icmUgZGUgYXJjaGl2byBpbnbDoWxpZG8uJyB9KTsKICAgICAg',
-  'cmV0dXJuOwogICAgfQoKICAgIHRyeSB7CiAgICAgIGZzLm1rZGlyU3luYyh0YXJnZXREaXIsIHsgcmVjdXJzaXZlOiB0cnVlIH0pOwogICAgICBjb25zdCB0',
-  'YXJnZXRQYXRoID0gcGF0aC5qb2luKHRhcmdldERpciwgc2FmZU5hbWUpOwogICAgICBjb25zdCB0ZW1wUGF0aCA9IHBhdGguam9pbih0YXJnZXREaXIsIGAu',
-  'JHtzYWZlTmFtZX0uJHtEYXRlLm5vdygpfS50bXBgKTsKICAgICAgZnMud3JpdGVGaWxlU3luYyh0ZW1wUGF0aCwgY29udGVudCwgJ3V0ZjgnKTsKICAgICAg',
-  'ZnMucmVuYW1lU3luYyh0ZW1wUGF0aCwgdGFyZ2V0UGF0aCk7CiAgICAgIGlmIChyZXF1ZXN0ZWREaXIgJiYgIXRhc2tJZCAmJiByZXF1ZXN0ZWREaXIgIT09',
-  'IGNmZy5vdXRwdXREaXIpIHsKICAgICAgICB3cml0ZURpc2tDb25maWcoeyBvdXRwdXREaXI6IHJlcXVlc3RlZERpciB9KTsKICAgICAgfQogICAgICBzZW5k',
-  'SnNvbihyZXMsIDIwMCwgewogICAgICAgIG9rOiB0cnVlLAogICAgICAgIGZpbGVQYXRoOiB0YXJnZXRQYXRoLAogICAgICAgIGZvbGRlck5hbWU6IHBhdGgu',
-  'YmFzZW5hbWUodGFyZ2V0RGlyKSB8fCB0YXJnZXREaXIsCiAgICAgIH0pOwogICAgfSBjYXRjaCAoZXJyKSB7CiAgICAgIHNlbmRKc29uKHJlcywgNTAwLCB7',
-  'CiAgICAgICAgb2s6IGZhbHNlLAogICAgICAgIGVycm9yOiBlcnIgJiYgZXJyLm1lc3NhZ2UgPyBlcnIubWVzc2FnZSA6ICdFcnJvciBlc2NyaWJpZW5kbyBh',
-  'cmNoaXZvIGVuIGRpc2NvLicsCiAgICAgIH0pOwogICAgfQogICAgcmV0dXJuOwogIH0KCiAgc2VuZEpzb24ocmVzLCA0MDQsIHsgb2s6IGZhbHNlLCBlcnJv',
-  'cjogJ0VuZHBvaW50IG5vIGVuY29udHJhZG8nIH0pOwp9CgpmdW5jdGlvbiBzdGFydExvY2FsRGlzdFNlcnZlcigpIHsKICByZXR1cm4gbmV3IFByb21pc2Uo',
-  'KHJlc29sdmUsIHJlamVjdCkgPT4gewogICAgY29uc3Qgc2VydmVyID0gaHR0cC5jcmVhdGVTZXJ2ZXIoYXN5bmMgKHJlcSwgcmVzKSA9PiB7CiAgICAgIHRy',
-  'eSB7CiAgICAgICAgY29uc3QgcmVxVXJsID0gbmV3IFVSTChyZXEudXJsIHx8ICcvJywgYGh0dHA6Ly8xMjcuMC4wLjE6JHtBUFBfUE9SVH1gKTsKICAgICAg',
-  'ICBjb25zdCBwYXRobmFtZSA9IGRlY29kZVVSSUNvbXBvbmVudChyZXFVcmwucGF0aG5hbWUgfHwgJy8nKTsKCiAgICAgICAgaWYgKHBhdGhuYW1lLnN0YXJ0',
-  'c1dpdGgoJy9fX2VsZWN0cm9uLWRpc2svJykpIHsKICAgICAgICAgIGF3YWl0IGhhbmRsZU5hdGl2ZURpc2tBcGkocmVxLCByZXMsIHBhdGhuYW1lLCByZXFV',
-  'cmwpOwogICAgICAgICAgcmV0dXJuOwogICAgICAgIH0KCiAgICAgICAgbGV0IHJlbFBhdGggPSBwYXRobmFtZTsKICAgICAgICBpZiAocmVsUGF0aCA9PT0g',
-  'Jy8nIHx8ICFyZWxQYXRoKSByZWxQYXRoID0gJy9pbmRleC5odG1sJzsKCiAgICAgICAgY29uc3Qgc2FmZVBhdGggPSBwYXRoLm5vcm1hbGl6ZShyZWxQYXRo',
-  'KS5yZXBsYWNlKC9eKFwuXC4oXC98XFx8JCkpKy8sICcnKTsKICAgICAgICBsZXQgZmlsZVBhdGggPSBwYXRoLmpvaW4oRElTVF9ESVIsIHNhZmVQYXRoKTsK',
-  'CiAgICAgICAgaWYgKCFmaWxlUGF0aC5zdGFydHNXaXRoKERJU1RfRElSKSB8fCAhZnMuZXhpc3RzU3luYyhmaWxlUGF0aCkgfHwgZnMuc3RhdFN5bmMoZmls',
-  'ZVBhdGgpLmlzRGlyZWN0b3J5KCkpIHsKICAgICAgICAgIGZpbGVQYXRoID0gcGF0aC5qb2luKERJU1RfRElSLCAnaW5kZXguaHRtbCcpOwogICAgICAgIH0K',
-  'CiAgICAgICAgY29uc3QgZXh0ID0gcGF0aC5leHRuYW1lKGZpbGVQYXRoKS50b0xvd2VyQ2FzZSgpOwogICAgICAgIGNvbnN0IGNvbnRlbnRUeXBlID0gTUlN',
-  'RV9UWVBFU1tleHRdIHx8ICdhcHBsaWNhdGlvbi9vY3RldC1zdHJlYW0nOwogICAgICAgIGNvbnN0IGJ1ZmZlciA9IGZzLnJlYWRGaWxlU3luYyhmaWxlUGF0',
-  'aCk7CiAgICAgICAgcmVzLndyaXRlSGVhZCgyMDAsIHsKICAgICAgICAgICdDb250ZW50LVR5cGUnOiBjb250ZW50VHlwZSwKICAgICAgICAgICdDb250ZW50',
-  'LUxlbmd0aCc6IGJ1ZmZlci5sZW5ndGgsCiAgICAgICAgICAnQ2FjaGUtQ29udHJvbCc6IGV4dCA9PT0gJy5odG1sJyA/ICduby1jYWNoZSwgbm8tc3RvcmUs',
-  'IG11c3QtcmV2YWxpZGF0ZScgOiAncHVibGljLCBtYXgtYWdlPTMxNTM2MDAwJywKICAgICAgICB9KTsKICAgICAgICByZXMuZW5kKGJ1ZmZlcik7CiAgICAg',
-  'IH0gY2F0Y2ggKGVycikgewogICAgICAgIHJlcy53cml0ZUhlYWQoNTAwLCB7ICdDb250ZW50LVR5cGUnOiAndGV4dC9wbGFpbjsgY2hhcnNldD11dGYtOCcg',
-  'fSk7CiAgICAgICAgcmVzLmVuZChlcnIgJiYgZXJyLm1lc3NhZ2UgPyBgSW50ZXJuYWwgZXJyb3I6ICR7ZXJyLm1lc3NhZ2V9YCA6ICdJbnRlcm5hbCBlcnJv',
-  'cicpOwogICAgICB9CiAgICB9KTsKCiAgICBsZXQgcG9ydFJldHJpZXMgPSAwOwogICAgc2VydmVyLm9uKCdlcnJvcicsIChlcnIpID0+IHsKICAgICAgaWYg',
-  'KGVyciAmJiBlcnIuY29kZSA9PT0gJ0VBRERSSU5VU0UnKSB7CiAgICAgICAgaWYgKHBvcnRSZXRyaWVzIDwgOCkgewogICAgICAgICAgcG9ydFJldHJpZXMr',
-  'KzsKICAgICAgICAgIHNldFRpbWVvdXQoKCkgPT4gewogICAgICAgICAgICBzZXJ2ZXIubGlzdGVuKEFQUF9QT1JULCAnMTI3LjAuMC4xJyk7CiAgICAgICAg',
-  'ICB9LCAxNTApOwogICAgICAgICAgcmV0dXJuOwogICAgICAgIH0KICAgICAgICBzZXJ2ZXIubGlzdGVuKDAsICcxMjcuMC4wLjEnLCAoKSA9PiB7CiAgICAg',
-  'ICAgICBjb25zdCBhZGRyID0gc2VydmVyLmFkZHJlc3MoKTsKICAgICAgICAgIHJlc29sdmUoeyBzZXJ2ZXIsIHBvcnQ6IHR5cGVvZiBhZGRyID09PSAnb2Jq',
-  'ZWN0JyAmJiBhZGRyID8gYWRkci5wb3J0IDogQVBQX1BPUlQgfSk7CiAgICAgICAgfSk7CiAgICAgIH0gZWxzZSB7CiAgICAgICAgcmVqZWN0KGVycik7CiAg',
-  'ICAgIH0KICAgIH0pOwoKICAgIHNlcnZlci5saXN0ZW4oQVBQX1BPUlQsICcxMjcuMC4wLjEnLCAoKSA9PiB7CiAgICAgIHJlc29sdmUoeyBzZXJ2ZXIsIHBv',
-  'cnQ6IEFQUF9QT1JUIH0pOwogICAgfSk7CiAgfSk7Cn0KCmZ1bmN0aW9uIGNyZWF0ZVdpbmRvdyhwb3J0KSB7CiAgaWYgKG1haW5XaW5kb3cgJiYgIW1haW5X',
-  'aW5kb3cuaXNEZXN0cm95ZWQoKSkgewogICAgaWYgKG1haW5XaW5kb3cuaXNNaW5pbWl6ZWQoKSkgbWFpbldpbmRvdy5yZXN0b3JlKCk7CiAgICBtYWluV2lu',
-  'ZG93LnNob3coKTsKICAgIG1haW5XaW5kb3cuZm9jdXMoKTsKICAgIHJldHVybjsKICB9CgogIGNvbnN0IGljb25QYXRoID0gcGF0aC5qb2luKERJU1RfRElS',
-  'LCAncHdhLTUxMng1MTIucG5nJyk7CiAgbWFpbldpbmRvdyA9IG5ldyBCcm93c2VyV2luZG93KHsKICAgIHdpZHRoOiAxMzYwLAogICAgaGVpZ2h0OiA4NjAs',
-  'CiAgICBtaW5XaWR0aDogMTAyNCwKICAgIG1pbkhlaWdodDogNjgwLAogICAgc2hvdzogdHJ1ZSwKICAgIHRpdGxlOiAnU01BUlQgUExBWUxJU1QgQUkgU1RV',
-  'RElPJywKICAgIGJhY2tncm91bmRDb2xvcjogJyMwOTBkMTYnLAogICAgaWNvbjogZnMuZXhpc3RzU3luYyhpY29uUGF0aCkgPyBpY29uUGF0aCA6IHVuZGVm',
-  'aW5lZCwKICAgIGF1dG9IaWRlTWVudUJhcjogdHJ1ZSwKICAgIHdlYlByZWZlcmVuY2VzOiB7CiAgICAgIGNvbnRleHRJc29sYXRpb246IHRydWUsCiAgICAg',
-  'IG5vZGVJbnRlZ3JhdGlvbjogZmFsc2UsCiAgICAgIGJhY2tncm91bmRUaHJvdHRsaW5nOiBmYWxzZSwKICAgIH0sCiAgfSk7CgogIE1lbnUuc2V0QXBwbGlj',
-  'YXRpb25NZW51KG51bGwpOwoKICBtYWluV2luZG93LndlYkNvbnRlbnRzLnNldFdpbmRvd09wZW5IYW5kbGVyKCh7IHVybCB9KSA9PiB7CiAgICBpZiAodXJs',
+  'CiAgICAgICAgcmV0dXJuOwogICAgICB9CiAgICAgIGNvbnN0IHN0ID0gYXdhaXQgZnMucHJvbWlzZXMuc3RhdChyZXNvbHZlZFRhcmdldCk7CiAgICAgIHJl',
+  'cy53cml0ZUhlYWQoMjAwLCB7CiAgICAgICAgJ0NvbnRlbnQtVHlwZSc6ICdhcHBsaWNhdGlvbi9vY3RldC1zdHJlYW0nLAogICAgICAgICdDb250ZW50LUxl',
+  'bmd0aCc6IHN0LnNpemUsCiAgICAgICAgJ1gtRmlsZS1TaXplJzogU3RyaW5nKHN0LnNpemUpLAogICAgICAgICdYLUZpbGUtTXRpbWUnOiBTdHJpbmcoTWF0',
+  'aC5yb3VuZChzdC5tdGltZU1zKSksCiAgICAgICAgJ0NhY2hlLUNvbnRyb2wnOiAnbm8tc3RvcmUnLAogICAgICB9KTsKICAgICAgY29uc3Qgc3RyZWFtID0g',
+  'ZnMuY3JlYXRlUmVhZFN0cmVhbShyZXNvbHZlZFRhcmdldCk7CiAgICAgIHN0cmVhbS5vbignZXJyb3InLCAoKSA9PiB7CiAgICAgICAgaWYgKCFyZXMuaGVh',
+  'ZGVyc1NlbnQpIHsKICAgICAgICAgIHNlbmRKc29uKHJlcywgNTAwLCB7IG9rOiBmYWxzZSwgZXJyb3I6ICdFcnJvciBsZXllbmRvIGFyY2hpdm8gZGUgYXVk',
+  'aW8uJyB9KTsKICAgICAgICB9IGVsc2UgewogICAgICAgICAgcmVzLmRlc3Ryb3koKTsKICAgICAgICB9CiAgICAgIH0pOwogICAgICBzdHJlYW0ucGlwZShy',
+  'ZXMpOwogICAgfSBjYXRjaCAoZXJyKSB7CiAgICAgIHNlbmRKc29uKHJlcywgNTAwLCB7CiAgICAgICAgb2s6IGZhbHNlLAogICAgICAgIGVycm9yOiBlcnIg',
+  'JiYgZXJyLm1lc3NhZ2UgPyBlcnIubWVzc2FnZSA6ICdFcnJvciBsZXllbmRvIGFyY2hpdm8gZGUgYXVkaW8uJywKICAgICAgfSk7CiAgICB9CiAgICByZXR1',
+  'cm47CiAgfQoKICBpZiAocGF0aG5hbWUgPT09ICcvX19lbGVjdHJvbi1kaXNrL3dyaXRlLWZpbGUnICYmIHJlcS5tZXRob2QgPT09ICdQT1NUJykgewogICAg',
+  'Y29uc3QgYm9keSA9IGF3YWl0IHJlYWRKc29uQm9keShyZXEpOwogICAgY29uc3QgY2ZnID0gcmVhZERpc2tDb25maWcoKTsKICAgIGNvbnN0IHRhc2tJZCA9',
+  'IHR5cGVvZiBib2R5LnRhc2tJZCA9PT0gJ3N0cmluZycgPyBib2R5LnRhc2tJZC50cmltKCkgOiAnJzsKICAgIGNvbnN0IHJlcXVlc3RlZERpciA9IHR5cGVv',
+  'ZiBib2R5LnRhcmdldERpciA9PT0gJ3N0cmluZycgPyBib2R5LnRhcmdldERpci50cmltKCkgOiAnJzsKICAgIGNvbnN0IGN1c3RvbURpciA9IHRhc2tJZCAm',
+  'JiBjZmcuY3VzdG9tT3V0cHV0RGlyc1t0YXNrSWRdID8gY2ZnLmN1c3RvbU91dHB1dERpcnNbdGFza0lkXSA6ICcnOwogICAgY29uc3QgdGFyZ2V0RGlyID0g',
+  'cmVxdWVzdGVkRGlyIHx8IGN1c3RvbURpciB8fCBjZmcub3V0cHV0RGlyOwogICAgY29uc3QgcmF3TmFtZSA9IHR5cGVvZiBib2R5LmZpbGVOYW1lID09PSAn',
+  'c3RyaW5nJyA/IGJvZHkuZmlsZU5hbWUudHJpbSgpIDogJyc7CiAgICBjb25zdCBzYWZlTmFtZSA9IHBhdGguYmFzZW5hbWUocmF3TmFtZSk7CiAgICBjb25z',
+  'dCBjb250ZW50ID0gdHlwZW9mIGJvZHkuY29udGVudCA9PT0gJ3N0cmluZycgPyBib2R5LmNvbnRlbnQgOiAnJzsKCiAgICBpZiAoIXRhcmdldERpcikgewog',
+  'ICAgICBzZW5kSnNvbihyZXMsIDQwMCwgeyBvazogZmFsc2UsIGNvZGU6ICdOT19GT0xERVInLCBlcnJvcjogJ05vIGhheSBjYXJwZXRhIGNvbmZpZ3VyYWRh',
+  'IGVuIGRpc2NvLicgfSk7CiAgICAgIHJldHVybjsKICAgIH0KICAgIGlmICghc2FmZU5hbWUpIHsKICAgICAgc2VuZEpzb24ocmVzLCA0MDAsIHsgb2s6IGZh',
+  'bHNlLCBlcnJvcjogJ05vbWJyZSBkZSBhcmNoaXZvIGludsOhbGlkby4nIH0pOwogICAgICByZXR1cm47CiAgICB9CgogICAgdHJ5IHsKICAgICAgZnMubWtk',
+  'aXJTeW5jKHRhcmdldERpciwgeyByZWN1cnNpdmU6IHRydWUgfSk7CiAgICAgIGNvbnN0IHRhcmdldFBhdGggPSBwYXRoLmpvaW4odGFyZ2V0RGlyLCBzYWZl',
+  'TmFtZSk7CiAgICAgIGNvbnN0IHRlbXBQYXRoID0gcGF0aC5qb2luKHRhcmdldERpciwgYC4ke3NhZmVOYW1lfS4ke0RhdGUubm93KCl9LnRtcGApOwogICAg',
+  'ICBmcy53cml0ZUZpbGVTeW5jKHRlbXBQYXRoLCBjb250ZW50LCAndXRmOCcpOwogICAgICBmcy5yZW5hbWVTeW5jKHRlbXBQYXRoLCB0YXJnZXRQYXRoKTsK',
+  'ICAgICAgaWYgKHJlcXVlc3RlZERpciAmJiAhdGFza0lkICYmIHJlcXVlc3RlZERpciAhPT0gY2ZnLm91dHB1dERpcikgewogICAgICAgIHdyaXRlRGlza0Nv',
+  'bmZpZyh7IG91dHB1dERpcjogcmVxdWVzdGVkRGlyIH0pOwogICAgICB9CiAgICAgIHNlbmRKc29uKHJlcywgMjAwLCB7CiAgICAgICAgb2s6IHRydWUsCiAg',
+  'ICAgICAgZmlsZVBhdGg6IHRhcmdldFBhdGgsCiAgICAgICAgZm9sZGVyTmFtZTogcGF0aC5iYXNlbmFtZSh0YXJnZXREaXIpIHx8IHRhcmdldERpciwKICAg',
+  'ICAgfSk7CiAgICB9IGNhdGNoIChlcnIpIHsKICAgICAgc2VuZEpzb24ocmVzLCA1MDAsIHsKICAgICAgICBvazogZmFsc2UsCiAgICAgICAgZXJyb3I6IGVy',
+  'ciAmJiBlcnIubWVzc2FnZSA/IGVyci5tZXNzYWdlIDogJ0Vycm9yIGVzY3JpYmllbmRvIGFyY2hpdm8gZW4gZGlzY28uJywKICAgICAgfSk7CiAgICB9CiAg',
+  'ICByZXR1cm47CiAgfQoKICBzZW5kSnNvbihyZXMsIDQwNCwgeyBvazogZmFsc2UsIGVycm9yOiAnRW5kcG9pbnQgbm8gZW5jb250cmFkbycgfSk7Cn0KCmNv',
+  'bnN0IHN0YXRpY0Fzc2V0Q2FjaGUgPSBuZXcgTWFwKCk7CmNvbnN0IFNUQVRJQ19DQUNIRV9NQVhfQllURVMgPSAyICogMTAyNCAqIDEwMjQ7CmNvbnN0IFNU',
+  'QVRJQ19DQUNIRV9NQVhfRU5UUklFUyA9IDY0OwoKZnVuY3Rpb24gc3RhcnRMb2NhbERpc3RTZXJ2ZXIoKSB7CiAgcmV0dXJuIG5ldyBQcm9taXNlKChyZXNv',
+  'bHZlLCByZWplY3QpID0+IHsKICAgIGNvbnN0IHNlcnZlciA9IGh0dHAuY3JlYXRlU2VydmVyKGFzeW5jIChyZXEsIHJlcykgPT4gewogICAgICB0cnkgewog',
+  'ICAgICAgIGNvbnN0IHJlcVVybCA9IG5ldyBVUkwocmVxLnVybCB8fCAnLycsIGBodHRwOi8vMTI3LjAuMC4xOiR7QVBQX1BPUlR9YCk7CiAgICAgICAgY29u',
+  'c3QgcGF0aG5hbWUgPSBkZWNvZGVVUklDb21wb25lbnQocmVxVXJsLnBhdGhuYW1lIHx8ICcvJyk7CgogICAgICAgIGlmIChwYXRobmFtZS5zdGFydHNXaXRo',
+  'KCcvX19lbGVjdHJvbi1kaXNrLycpKSB7CiAgICAgICAgICBhd2FpdCBoYW5kbGVOYXRpdmVEaXNrQXBpKHJlcSwgcmVzLCBwYXRobmFtZSwgcmVxVXJsKTsK',
+  'ICAgICAgICAgIHJldHVybjsKICAgICAgICB9CgogICAgICAgIGxldCByZWxQYXRoID0gcGF0aG5hbWU7CiAgICAgICAgaWYgKHJlbFBhdGggPT09ICcvJyB8',
+  'fCAhcmVsUGF0aCkgcmVsUGF0aCA9ICcvaW5kZXguaHRtbCc7CgogICAgICAgIGNvbnN0IHNhZmVQYXRoID0gcGF0aC5ub3JtYWxpemUocmVsUGF0aCkucmVw',
+  'bGFjZSgvXihcLlwuKFwvfFxcfCQpKSsvLCAnJyk7CiAgICAgICAgbGV0IGZpbGVQYXRoID0gcGF0aC5qb2luKERJU1RfRElSLCBzYWZlUGF0aCk7CgogICAg',
+  'ICAgIGlmICghZmlsZVBhdGguc3RhcnRzV2l0aChESVNUX0RJUikgfHwgIWZzLmV4aXN0c1N5bmMoZmlsZVBhdGgpIHx8IGZzLnN0YXRTeW5jKGZpbGVQYXRo',
+  'KS5pc0RpcmVjdG9yeSgpKSB7CiAgICAgICAgICBmaWxlUGF0aCA9IHBhdGguam9pbihESVNUX0RJUiwgJ2luZGV4Lmh0bWwnKTsKICAgICAgICB9CgogICAg',
+  'ICAgIGNvbnN0IGV4dCA9IHBhdGguZXh0bmFtZShmaWxlUGF0aCkudG9Mb3dlckNhc2UoKTsKICAgICAgICBjb25zdCBjb250ZW50VHlwZSA9IE1JTUVfVFlQ',
+  'RVNbZXh0XSB8fCAnYXBwbGljYXRpb24vb2N0ZXQtc3RyZWFtJzsKICAgICAgICBjb25zdCBpc0h0bWwgPSBleHQgPT09ICcuaHRtbCc7CgogICAgICAgIGxl',
+  'dCBidWZmZXIgPSAhaXNIdG1sID8gc3RhdGljQXNzZXRDYWNoZS5nZXQoZmlsZVBhdGgpIDogdW5kZWZpbmVkOwogICAgICAgIGlmICghYnVmZmVyKSB7CiAg',
+  'ICAgICAgICBidWZmZXIgPSBhd2FpdCBmcy5wcm9taXNlcy5yZWFkRmlsZShmaWxlUGF0aCk7CiAgICAgICAgICBpZiAoIWlzSHRtbCAmJiBidWZmZXIubGVu',
+  'Z3RoIDw9IFNUQVRJQ19DQUNIRV9NQVhfQllURVMpIHsKICAgICAgICAgICAgaWYgKHN0YXRpY0Fzc2V0Q2FjaGUuc2l6ZSA+PSBTVEFUSUNfQ0FDSEVfTUFY',
+  'X0VOVFJJRVMpIHsKICAgICAgICAgICAgICBjb25zdCBmaXJzdEtleSA9IHN0YXRpY0Fzc2V0Q2FjaGUua2V5cygpLm5leHQoKS52YWx1ZTsKICAgICAgICAg',
+  'ICAgICBpZiAoZmlyc3RLZXkpIHN0YXRpY0Fzc2V0Q2FjaGUuZGVsZXRlKGZpcnN0S2V5KTsKICAgICAgICAgICAgfQogICAgICAgICAgICBzdGF0aWNBc3Nl',
+  'dENhY2hlLnNldChmaWxlUGF0aCwgYnVmZmVyKTsKICAgICAgICAgIH0KICAgICAgICB9CgogICAgICAgIHJlcy53cml0ZUhlYWQoMjAwLCB7CiAgICAgICAg',
+  'ICAnQ29udGVudC1UeXBlJzogY29udGVudFR5cGUsCiAgICAgICAgICAnQ29udGVudC1MZW5ndGgnOiBidWZmZXIubGVuZ3RoLAogICAgICAgICAgJ0NhY2hl',
+  'LUNvbnRyb2wnOiBpc0h0bWwgPyAnbm8tY2FjaGUsIG5vLXN0b3JlLCBtdXN0LXJldmFsaWRhdGUnIDogJ3B1YmxpYywgbWF4LWFnZT0zMTUzNjAwMCwgaW1t',
+  'dXRhYmxlJywKICAgICAgICB9KTsKICAgICAgICByZXMuZW5kKGJ1ZmZlcik7CiAgICAgIH0gY2F0Y2ggKGVycikgewogICAgICAgIHJlcy53cml0ZUhlYWQo',
+  'NTAwLCB7ICdDb250ZW50LVR5cGUnOiAndGV4dC9wbGFpbjsgY2hhcnNldD11dGYtOCcgfSk7CiAgICAgICAgcmVzLmVuZChlcnIgJiYgZXJyLm1lc3NhZ2Ug',
+  'PyBgSW50ZXJuYWwgZXJyb3I6ICR7ZXJyLm1lc3NhZ2V9YCA6ICdJbnRlcm5hbCBlcnJvcicpOwogICAgICB9CiAgICB9KTsKCiAgICBsZXQgcG9ydFJldHJp',
+  'ZXMgPSAwOwogICAgc2VydmVyLm9uKCdlcnJvcicsIChlcnIpID0+IHsKICAgICAgaWYgKGVyciAmJiBlcnIuY29kZSA9PT0gJ0VBRERSSU5VU0UnKSB7CiAg',
+  'ICAgICAgaWYgKHBvcnRSZXRyaWVzIDwgOCkgewogICAgICAgICAgcG9ydFJldHJpZXMrKzsKICAgICAgICAgIHNldFRpbWVvdXQoKCkgPT4gewogICAgICAg',
+  'ICAgICBzZXJ2ZXIubGlzdGVuKEFQUF9QT1JULCAnMTI3LjAuMC4xJyk7CiAgICAgICAgICB9LCAxNTApOwogICAgICAgICAgcmV0dXJuOwogICAgICAgIH0K',
+  'ICAgICAgICBzZXJ2ZXIubGlzdGVuKDAsICcxMjcuMC4wLjEnLCAoKSA9PiB7CiAgICAgICAgICBjb25zdCBhZGRyID0gc2VydmVyLmFkZHJlc3MoKTsKICAg',
+  'ICAgICAgIHJlc29sdmUoeyBzZXJ2ZXIsIHBvcnQ6IHR5cGVvZiBhZGRyID09PSAnb2JqZWN0JyAmJiBhZGRyID8gYWRkci5wb3J0IDogQVBQX1BPUlQgfSk7',
+  'CiAgICAgICAgfSk7CiAgICAgIH0gZWxzZSB7CiAgICAgICAgcmVqZWN0KGVycik7CiAgICAgIH0KICAgIH0pOwoKICAgIHNlcnZlci5saXN0ZW4oQVBQX1BP',
+  'UlQsICcxMjcuMC4wLjEnLCAoKSA9PiB7CiAgICAgIHJlc29sdmUoeyBzZXJ2ZXIsIHBvcnQ6IEFQUF9QT1JUIH0pOwogICAgfSk7CiAgfSk7Cn0KCmZ1bmN0',
+  'aW9uIGNyZWF0ZVdpbmRvdyhwb3J0KSB7CiAgaWYgKG1haW5XaW5kb3cgJiYgIW1haW5XaW5kb3cuaXNEZXN0cm95ZWQoKSkgewogICAgaWYgKG1haW5XaW5k',
+  'b3cuaXNNaW5pbWl6ZWQoKSkgbWFpbldpbmRvdy5yZXN0b3JlKCk7CiAgICBtYWluV2luZG93LnNob3coKTsKICAgIG1haW5XaW5kb3cuZm9jdXMoKTsKICAg',
+  'IHJldHVybjsKICB9CgogIGNvbnN0IGljb25QYXRoID0gcGF0aC5qb2luKERJU1RfRElSLCAncHdhLTUxMng1MTIucG5nJyk7CiAgbWFpbldpbmRvdyA9IG5l',
+  'dyBCcm93c2VyV2luZG93KHsKICAgIHdpZHRoOiAxMzYwLAogICAgaGVpZ2h0OiA4NjAsCiAgICBtaW5XaWR0aDogMTAyNCwKICAgIG1pbkhlaWdodDogNjgw',
+  'LAogICAgc2hvdzogZmFsc2UsCiAgICB0aXRsZTogJ1NNQVJUIFBMQVlMSVNUIEFJIFNUVURJTycsCiAgICBiYWNrZ3JvdW5kQ29sb3I6ICcjMDkwZDE2JywK',
+  'ICAgIGljb246IGZzLmV4aXN0c1N5bmMoaWNvblBhdGgpID8gaWNvblBhdGggOiB1bmRlZmluZWQsCiAgICBhdXRvSGlkZU1lbnVCYXI6IHRydWUsCiAgICB3',
+  'ZWJQcmVmZXJlbmNlczogewogICAgICBjb250ZXh0SXNvbGF0aW9uOiB0cnVlLAogICAgICBub2RlSW50ZWdyYXRpb246IGZhbHNlLAogICAgICBiYWNrZ3Jv',
+  'dW5kVGhyb3R0bGluZzogZmFsc2UsCiAgICAgIHNwZWxsY2hlY2s6IGZhbHNlLAogICAgfSwKICB9KTsKCiAgTWVudS5zZXRBcHBsaWNhdGlvbk1lbnUobnVs',
+  'bCk7CgogIGxldCB3aW5kb3dTaG93biA9IGZhbHNlOwogIGNvbnN0IHJldmVhbFdpbmRvdyA9ICgpID0+IHsKICAgIGlmICh3aW5kb3dTaG93biB8fCAhbWFp',
+  'bldpbmRvdyB8fCBtYWluV2luZG93LmlzRGVzdHJveWVkKCkpIHJldHVybjsKICAgIHdpbmRvd1Nob3duID0gdHJ1ZTsKICAgIG1haW5XaW5kb3cuc2hvdygp',
+  'OwogICAgbWFpbldpbmRvdy5mb2N1cygpOwogIH07CiAgbWFpbldpbmRvdy5vbmNlKCdyZWFkeS10by1zaG93JywgcmV2ZWFsV2luZG93KTsKICBjb25zdCBz',
+  'aG93RmFsbGJhY2tUaW1lciA9IHNldFRpbWVvdXQocmV2ZWFsV2luZG93LCAyMjAwKTsKCiAgY29uc3QgbG9jYWxPcmlnaW5QcmVmaXggPSBgaHR0cDovLzEy',
+  'Ny4wLjAuMToke3BvcnR9YDsKICBtYWluV2luZG93LndlYkNvbnRlbnRzLnNldFdpbmRvd09wZW5IYW5kbGVyKCh7IHVybCB9KSA9PiB7CiAgICBpZiAodXJs',
   'LnN0YXJ0c1dpdGgoJ2h0dHA6Ly8xMjcuMC4wLjEnKSB8fCB1cmwuc3RhcnRzV2l0aCgnaHR0cDovL2xvY2FsaG9zdCcpKSB7CiAgICAgIHJldHVybiB7IGFj',
   'dGlvbjogJ2FsbG93JyB9OwogICAgfQogICAgc2hlbGwub3BlbkV4dGVybmFsKHVybCk7CiAgICByZXR1cm4geyBhY3Rpb246ICdkZW55JyB9OwogIH0pOwoK',
-  'ICBsZXQgbG9hZFJldHJpZXMgPSAwOwogIG1haW5XaW5kb3cud2ViQ29udGVudHMub24oJ2RpZC1mYWlsLWxvYWQnLCAoKSA9PiB7CiAgICBpZiAobWFpbldp',
-  'bmRvdyAmJiAhbWFpbldpbmRvdy5pc0Rlc3Ryb3llZCgpICYmIGxvYWRSZXRyaWVzIDwgNSkgewogICAgICBsb2FkUmV0cmllcysrOwogICAgICBzZXRUaW1l',
-  'b3V0KCgpID0+IHsKICAgICAgICBpZiAobWFpbldpbmRvdyAmJiAhbWFpbldpbmRvdy5pc0Rlc3Ryb3llZCgpKSB7CiAgICAgICAgICBtYWluV2luZG93Lmxv',
-  'YWRVUkwoYGh0dHA6Ly8xMjcuMC4wLjE6JHtwb3J0fS9gKTsKICAgICAgICB9CiAgICAgIH0sIDQwMCk7CiAgICB9CiAgfSk7CgogIG1haW5XaW5kb3cubG9h',
-  'ZFVSTChgaHR0cDovLzEyNy4wLjAuMToke3BvcnR9L2ApOwoKICBtYWluV2luZG93Lm9uKCdjbG9zZWQnLCAoKSA9PiB7CiAgICBtYWluV2luZG93ID0gbnVs',
-  'bDsKICB9KTsKfQoKY29uc3QgZ290TG9jayA9IGFwcC5yZXF1ZXN0U2luZ2xlSW5zdGFuY2VMb2NrKCk7CmlmICghZ290TG9jaykgewogIGFwcC5xdWl0KCk7',
-  'Cn0gZWxzZSB7CiAgYXBwLm9uKCdzZWNvbmQtaW5zdGFuY2UnLCAoKSA9PiB7CiAgICBpZiAobWFpbldpbmRvdyAmJiAhbWFpbldpbmRvdy5pc0Rlc3Ryb3ll',
-  'ZCgpKSB7CiAgICAgIGlmIChtYWluV2luZG93LmlzTWluaW1pemVkKCkpIG1haW5XaW5kb3cucmVzdG9yZSgpOwogICAgICBtYWluV2luZG93LnNob3coKTsK',
-  'ICAgICAgbWFpbldpbmRvdy5mb2N1cygpOwogICAgfSBlbHNlIGlmIChsb2NhbFNlcnZlcikgewogICAgICBjcmVhdGVXaW5kb3coYWN0aXZlUG9ydCk7CiAg',
-  'ICB9CiAgfSk7CgogIGFwcC53aGVuUmVhZHkoKQogICAgLnRoZW4oYXN5bmMgKCkgPT4gewogICAgICB0cnkgewogICAgICAgIHNlc3Npb24uZGVmYXVsdFNl',
-  'c3Npb24uc2V0UGVybWlzc2lvbkNoZWNrSGFuZGxlcigoKSA9PiB0cnVlKTsKICAgICAgICBzZXNzaW9uLmRlZmF1bHRTZXNzaW9uLnNldFBlcm1pc3Npb25S',
-  'ZXF1ZXN0SGFuZGxlcigoX3djLCBfcGVybSwgY2FsbGJhY2spID0+IHsKICAgICAgICAgIGNhbGxiYWNrKHRydWUpOwogICAgICAgIH0pOwogICAgICB9IGNh',
-  'dGNoIHsKICAgICAgICAvLyBpZ25vcmUgcGVybWlzc2lvbiBoYW5kbGVyIGZhbGxiYWNrCiAgICAgIH0KCiAgICAgIHRyeSB7CiAgICAgICAgcG93ZXJCbG9j',
-  'a2VySWQgPSBwb3dlclNhdmVCbG9ja2VyLnN0YXJ0KCdwcmV2ZW50LWFwcC1zdXNwZW5zaW9uJyk7CiAgICAgIH0gY2F0Y2ggewogICAgICAgIC8vIGlnbm9y',
-  'ZSBwb3dlclNhdmVCbG9ja2VyIGZhbGxiYWNrCiAgICAgIH0KCiAgICAgIGNvbnN0IHsgc2VydmVyLCBwb3J0IH0gPSBhd2FpdCBzdGFydExvY2FsRGlzdFNl',
-  'cnZlcigpOwogICAgICBsb2NhbFNlcnZlciA9IHNlcnZlcjsKICAgICAgYWN0aXZlUG9ydCA9IHBvcnQ7CiAgICAgIGNyZWF0ZVdpbmRvdyhwb3J0KTsKCiAg',
-  'ICAgIGFwcC5vbignYWN0aXZhdGUnLCAoKSA9PiB7CiAgICAgICAgaWYgKEJyb3dzZXJXaW5kb3cuZ2V0QWxsV2luZG93cygpLmxlbmd0aCA9PT0gMCkgewog',
-  'ICAgICAgICAgY3JlYXRlV2luZG93KGFjdGl2ZVBvcnQpOwogICAgICAgIH0KICAgICAgfSk7CiAgICB9KQogICAgLmNhdGNoKChlcnIpID0+IHsKICAgICAg',
-  'ZGlhbG9nLnNob3dFcnJvckJveCgKICAgICAgICAnRXJyb3IgYWwgaW5pY2lhciBTTUFSVCBQTEFZTElTVCBBSSBTVFVESU8nLAogICAgICAgIGVyciAmJiBl',
-  'cnIubWVzc2FnZSA/IGVyci5tZXNzYWdlIDogJ05vIHNlIHB1ZG8gaW5pY2lhciBlbCBzZXJ2aWRvciBsb2NhbC4nCiAgICAgICk7CiAgICAgIGFwcC5leGl0',
-  'KDEpOwogICAgfSk7CgogIGFwcC5vbignd2luZG93LWFsbC1jbG9zZWQnLCAoKSA9PiB7CiAgICBpZiAocG93ZXJCbG9ja2VySWQgIT09IG51bGwpIHsKICAg',
-  'ICAgdHJ5IHsKICAgICAgICBpZiAocG93ZXJTYXZlQmxvY2tlci5pc1N0YXJ0ZWQocG93ZXJCbG9ja2VySWQpKSB7CiAgICAgICAgICBwb3dlclNhdmVCbG9j',
-  'a2VyLnN0b3AocG93ZXJCbG9ja2VySWQpOwogICAgICAgIH0KICAgICAgfSBjYXRjaCB7CiAgICAgICAgLy8gaWdub3JlCiAgICAgIH0KICAgICAgcG93ZXJC',
-  'bG9ja2VySWQgPSBudWxsOwogICAgfQogICAgaWYgKGxvY2FsU2VydmVyKSB7CiAgICAgIHRyeSB7CiAgICAgICAgaWYgKHR5cGVvZiBsb2NhbFNlcnZlci5j',
-  'bG9zZUFsbENvbm5lY3Rpb25zID09PSAnZnVuY3Rpb24nKSB7CiAgICAgICAgICBsb2NhbFNlcnZlci5jbG9zZUFsbENvbm5lY3Rpb25zKCk7CiAgICAgICAg',
-  'fQogICAgICAgIGxvY2FsU2VydmVyLmNsb3NlKCk7CiAgICAgIH0gY2F0Y2ggewogICAgICAgIC8vIGlnbm9yZQogICAgICB9CiAgICAgIGxvY2FsU2VydmVy',
-  'ID0gbnVsbDsKICAgIH0KICAgIGlmIChwcm9jZXNzLnBsYXRmb3JtICE9PSAnZGFyd2luJykgewogICAgICBhcHAucXVpdCgpOwogICAgICBzZXRUaW1lb3V0',
-  'KCgpID0+IGFwcC5leGl0KDApLCAyNTApOwogICAgfQogIH0pOwp9Cg=='
+  'ICBtYWluV2luZG93LndlYkNvbnRlbnRzLm9uKCd3aWxsLW5hdmlnYXRlJywgKGV2ZW50LCB1cmwpID0+IHsKICAgIGlmICghdXJsLnN0YXJ0c1dpdGgobG9j',
+  'YWxPcmlnaW5QcmVmaXgpICYmICF1cmwuc3RhcnRzV2l0aChgaHR0cDovL2xvY2FsaG9zdDoke3BvcnR9YCkpIHsKICAgICAgZXZlbnQucHJldmVudERlZmF1',
+  'bHQoKTsKICAgICAgaWYgKC9eaHR0cHM/OlwvXC8vaS50ZXN0KHVybCkpIHsKICAgICAgICBzaGVsbC5vcGVuRXh0ZXJuYWwodXJsKTsKICAgICAgfQogICAg',
+  'fQogIH0pOwoKICBsZXQgbG9hZFJldHJpZXMgPSAwOwogIG1haW5XaW5kb3cud2ViQ29udGVudHMub24oJ2RpZC1mYWlsLWxvYWQnLCAoKSA9PiB7CiAgICBp',
+  'ZiAobWFpbldpbmRvdyAmJiAhbWFpbldpbmRvdy5pc0Rlc3Ryb3llZCgpICYmIGxvYWRSZXRyaWVzIDwgNSkgewogICAgICBsb2FkUmV0cmllcysrOwogICAg',
+  'ICBzZXRUaW1lb3V0KCgpID0+IHsKICAgICAgICBpZiAobWFpbldpbmRvdyAmJiAhbWFpbldpbmRvdy5pc0Rlc3Ryb3llZCgpKSB7CiAgICAgICAgICBtYWlu',
+  'V2luZG93LmxvYWRVUkwoYCR7bG9jYWxPcmlnaW5QcmVmaXh9L2ApOwogICAgICAgIH0KICAgICAgfSwgNDAwKTsKICAgIH0KICB9KTsKCiAgbWFpbldpbmRv',
+  'dy5sb2FkVVJMKGAke2xvY2FsT3JpZ2luUHJlZml4fS9gKTsKCiAgbWFpbldpbmRvdy5vbignY2xvc2VkJywgKCkgPT4gewogICAgY2xlYXJUaW1lb3V0KHNo',
+  'b3dGYWxsYmFja1RpbWVyKTsKICAgIG1haW5XaW5kb3cgPSBudWxsOwogIH0pOwp9Cgpjb25zdCBnb3RMb2NrID0gYXBwLnJlcXVlc3RTaW5nbGVJbnN0YW5j',
+  'ZUxvY2soKTsKaWYgKCFnb3RMb2NrKSB7CiAgYXBwLnF1aXQoKTsKfSBlbHNlIHsKICBhcHAub24oJ3NlY29uZC1pbnN0YW5jZScsICgpID0+IHsKICAgIGlm',
+  'IChtYWluV2luZG93ICYmICFtYWluV2luZG93LmlzRGVzdHJveWVkKCkpIHsKICAgICAgaWYgKG1haW5XaW5kb3cuaXNNaW5pbWl6ZWQoKSkgbWFpbldpbmRv',
+  'dy5yZXN0b3JlKCk7CiAgICAgIG1haW5XaW5kb3cuc2hvdygpOwogICAgICBtYWluV2luZG93LmZvY3VzKCk7CiAgICB9IGVsc2UgaWYgKGxvY2FsU2VydmVy',
+  'KSB7CiAgICAgIGNyZWF0ZVdpbmRvdyhhY3RpdmVQb3J0KTsKICAgIH0KICB9KTsKCiAgYXBwLndoZW5SZWFkeSgpCiAgICAudGhlbihhc3luYyAoKSA9PiB7',
+  'CiAgICAgIHRyeSB7CiAgICAgICAgc2Vzc2lvbi5kZWZhdWx0U2Vzc2lvbi5zZXRQZXJtaXNzaW9uQ2hlY2tIYW5kbGVyKCgpID0+IHRydWUpOwogICAgICAg',
+  'IHNlc3Npb24uZGVmYXVsdFNlc3Npb24uc2V0UGVybWlzc2lvblJlcXVlc3RIYW5kbGVyKChfd2MsIF9wZXJtLCBjYWxsYmFjaykgPT4gewogICAgICAgICAg',
+  'Y2FsbGJhY2sodHJ1ZSk7CiAgICAgICAgfSk7CiAgICAgIH0gY2F0Y2ggewogICAgICAgIC8vIGlnbm9yZSBwZXJtaXNzaW9uIGhhbmRsZXIgZmFsbGJhY2sK',
+  'ICAgICAgfQoKICAgICAgdHJ5IHsKICAgICAgICBwb3dlckJsb2NrZXJJZCA9IHBvd2VyU2F2ZUJsb2NrZXIuc3RhcnQoJ3ByZXZlbnQtYXBwLXN1c3BlbnNp',
+  'b24nKTsKICAgICAgfSBjYXRjaCB7CiAgICAgICAgLy8gaWdub3JlIHBvd2VyU2F2ZUJsb2NrZXIgZmFsbGJhY2sKICAgICAgfQoKICAgICAgY29uc3QgeyBz',
+  'ZXJ2ZXIsIHBvcnQgfSA9IGF3YWl0IHN0YXJ0TG9jYWxEaXN0U2VydmVyKCk7CiAgICAgIGxvY2FsU2VydmVyID0gc2VydmVyOwogICAgICBhY3RpdmVQb3J0',
+  'ID0gcG9ydDsKICAgICAgY3JlYXRlV2luZG93KHBvcnQpOwoKICAgICAgYXBwLm9uKCdhY3RpdmF0ZScsICgpID0+IHsKICAgICAgICBpZiAoQnJvd3Nlcldp',
+  'bmRvdy5nZXRBbGxXaW5kb3dzKCkubGVuZ3RoID09PSAwKSB7CiAgICAgICAgICBjcmVhdGVXaW5kb3coYWN0aXZlUG9ydCk7CiAgICAgICAgfQogICAgICB9',
+  'KTsKICAgIH0pCiAgICAuY2F0Y2goKGVycikgPT4gewogICAgICBkaWFsb2cuc2hvd0Vycm9yQm94KAogICAgICAgICdFcnJvciBhbCBpbmljaWFyIFNNQVJU',
+  'IFBMQVlMSVNUIEFJIFNUVURJTycsCiAgICAgICAgZXJyICYmIGVyci5tZXNzYWdlID8gZXJyLm1lc3NhZ2UgOiAnTm8gc2UgcHVkbyBpbmljaWFyIGVsIHNl',
+  'cnZpZG9yIGxvY2FsLicKICAgICAgKTsKICAgICAgYXBwLmV4aXQoMSk7CiAgICB9KTsKCiAgYXBwLm9uKCd3aW5kb3ctYWxsLWNsb3NlZCcsICgpID0+IHsK',
+  'ICAgIGlmIChwb3dlckJsb2NrZXJJZCAhPT0gbnVsbCkgewogICAgICB0cnkgewogICAgICAgIGlmIChwb3dlclNhdmVCbG9ja2VyLmlzU3RhcnRlZChwb3dl',
+  'ckJsb2NrZXJJZCkpIHsKICAgICAgICAgIHBvd2VyU2F2ZUJsb2NrZXIuc3RvcChwb3dlckJsb2NrZXJJZCk7CiAgICAgICAgfQogICAgICB9IGNhdGNoIHsK',
+  'ICAgICAgICAvLyBpZ25vcmUKICAgICAgfQogICAgICBwb3dlckJsb2NrZXJJZCA9IG51bGw7CiAgICB9CiAgICBpZiAobG9jYWxTZXJ2ZXIpIHsKICAgICAg',
+  'dHJ5IHsKICAgICAgICBpZiAodHlwZW9mIGxvY2FsU2VydmVyLmNsb3NlQWxsQ29ubmVjdGlvbnMgPT09ICdmdW5jdGlvbicpIHsKICAgICAgICAgIGxvY2Fs',
+  'U2VydmVyLmNsb3NlQWxsQ29ubmVjdGlvbnMoKTsKICAgICAgICB9CiAgICAgICAgbG9jYWxTZXJ2ZXIuY2xvc2UoKTsKICAgICAgfSBjYXRjaCB7CiAgICAg',
+  'ICAgLy8gaWdub3JlCiAgICAgIH0KICAgICAgbG9jYWxTZXJ2ZXIgPSBudWxsOwogICAgfQogICAgaWYgKHByb2Nlc3MucGxhdGZvcm0gIT09ICdkYXJ3aW4n',
+  'KSB7CiAgICAgIGFwcC5xdWl0KCk7CiAgICAgIHNldFRpbWVvdXQoKCkgPT4gYXBwLmV4aXQoMCksIDI1MCk7CiAgICB9CiAgfSk7Cn0K',
 ].join('');
 
 export function buildExeInstallerBat(): string {
@@ -1400,3 +1702,67 @@ export function buildExeInstallerBat(): string {
     '',
   ].join('\r\n');
 }
+
+export function buildStandaloneWindowBat(appUrl: string): string {
+  let safeUrl = '';
+  try {
+    const parsed = new URL((appUrl || '').trim());
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      safeUrl = parsed.origin + '/';
+    }
+  } catch {
+    safeUrl = '';
+  }
+  // Strip any cmd.exe metacharacters defensively
+  safeUrl = safeUrl.replace(/["%&|<>^;\r\n\t ]/g, '');
+
+  return [
+    '@echo off',
+    'chcp 65001 >nul',
+    'title SMART PLAYLIST AI STUDIO - Inicio Independiente',
+    '',
+    ':: 1. Si el instalador nativo Windows (.EXE) esta instalado, abrirlo directamente (100% autonomo y offline)',
+    'if exist "%LOCALAPPDATA%\\Programs\\SMART PLAYLIST AI STUDIO\\SMART PLAYLIST AI STUDIO.exe" (',
+    '  start "" "%LOCALAPPDATA%\\Programs\\SMART PLAYLIST AI STUDIO\\SMART PLAYLIST AI STUDIO.exe"',
+    '  exit /b 0',
+    ')',
+    'if exist "%ProgramFiles%\\SMART PLAYLIST AI STUDIO\\SMART PLAYLIST AI STUDIO.exe" (',
+    '  start "" "%ProgramFiles%\\SMART PLAYLIST AI STUDIO\\SMART PLAYLIST AI STUDIO.exe"',
+    '  exit /b 0',
+    ')',
+    'if exist "%ProgramFiles(x86)%\\SMART PLAYLIST AI STUDIO\\SMART PLAYLIST AI STUDIO.exe" (',
+    '  start "" "%ProgramFiles(x86)%\\SMART PLAYLIST AI STUDIO\\SMART PLAYLIST AI STUDIO.exe"',
+    '  exit /b 0',
+    ')',
+    '',
+    safeUrl
+      ? `set "APP_URL=${safeUrl}"`
+      : 'set /p "APP_URL=Pega la direccion de tu app publicada (https://...): "',
+    'if "%APP_URL%"=="" (',
+    '  echo [ERROR] No se indico la direccion de la aplicacion.',
+    '  pause',
+    '  exit /b 1',
+    ')',
+    '',
+    ':: 2. Abrir en ventana dedicada independiente (sin pestanas ni barras, sin abrir Google AI Studio)',
+    'set "EDGE_EXE=%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe"',
+    'if not exist "%EDGE_EXE%" set "EDGE_EXE=%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe"',
+    'set "CHROME_EXE=%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe"',
+    'if not exist "%CHROME_EXE%" set "CHROME_EXE=%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe"',
+    'if not exist "%CHROME_EXE%" set "CHROME_EXE=%LOCALAPPDATA%\\Google\\Chrome\\Application\\chrome.exe"',
+    '',
+    'if exist "%EDGE_EXE%" (',
+    '  start "" "%EDGE_EXE%" --app=%APP_URL% --start-maximized',
+    '  exit /b 0',
+    ')',
+    'if exist "%CHROME_EXE%" (',
+    '  start "" "%CHROME_EXE%" --app=%APP_URL% --start-maximized',
+    '  exit /b 0',
+    ')',
+    '',
+    'start "" "%APP_URL%"',
+    'exit /b 0',
+    '',
+  ].join('\r\n');
+}
+

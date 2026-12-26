@@ -1,4 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   DEFAULT_SETTINGS,
   db,
@@ -43,7 +51,10 @@ import {
   type SchedulerDirectoryStatus,
 } from '../services/schedulerService';
 import { normalizeText } from '../services/metadataParser';
-import { deduceGenreBySimilarity } from '../services/voiceAndGenreInference';
+import {
+  buildLabeledGenreReferencePool,
+  deduceGenreBySimilarity,
+} from '../services/voiceAndGenreInference';
 import {
   DEFAULT_INTELLIGENCE_CONFIG,
   DEFAULT_VOICE_WEIGHTS,
@@ -97,11 +108,12 @@ export const createDefaultGeneratorConfig = (
   voiceWeights: { ...DEFAULT_VOICE_WEIGHTS },
   intelligence: { ...DEFAULT_INTELLIGENCE_CONFIG },
   noRepeatTracks: true,
-  noRepeatArtists: false,
+  noRepeatArtists: true,
+  noRepeatAlbums: true,
   respectAntiRepeat: true,
   antiRepeatHours: cfg.antiRepeatHours,
   artistSeparation: cfg.artistSeparation,
-  albumSeparation: 1,
+  albumSeparation: 4,
   maxTrackDurationSec: null,
   spots: {
     enabled: false,
@@ -245,6 +257,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
 
   const hasHealedStartupRef = useRef(false);
+  const registeredElectronFoldersRef = useRef<Map<string, string>>(new Map());
+  const foldersRef = useRef<LinkedFolder[]>([]);
+  const schedulesRef = useRef<ScheduledTask[]>([]);
 
   const refreshAll = useCallback(async () => {
     if (!hasHealedStartupRef.current) {
@@ -256,38 +271,92 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     }
     try {
-      const [t, f, p, gp, s, u, l, cfg, dirStatus] = await Promise.all([
+      const [t, fRaw, pRaw, gpRaw, s, u, l, cfg, dirStatus] = await Promise.all([
         db.tracks.toArray(),
-        db.folders.orderBy('lastScannedAt').reverse().toArray(),
-        db.playlists.orderBy('updatedAt').reverse().toArray(),
-        db.generatorProfiles.orderBy('createdAt').reverse().toArray(),
+        db.folders.orderBy('lastScannedAt').reverse().toArray().catch(async () => {
+          const all = await db.folders.toArray();
+          return [...all].sort((a, b) => (b.lastScannedAt || 0) - (a.lastScannedAt || 0));
+        }),
+        db.playlists.orderBy('updatedAt').reverse().toArray().catch(async () => {
+          const all = await db.playlists.toArray();
+          return [...all].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        }),
+        db.generatorProfiles.orderBy('createdAt').reverse().toArray().catch(async () => {
+          const all = await db.generatorProfiles.toArray();
+          return [...all].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        }),
         db.schedules.toArray(),
-        db.usageHistory.orderBy('usedAt').reverse().limit(500).toArray(),
-        db.activityLogs.orderBy('timestamp').reverse().limit(300).toArray(),
+        db.usageHistory.orderBy('usedAt').reverse().limit(500).toArray().catch(async () => {
+          const all = await db.usageHistory.toArray();
+          return [...all].sort((a, b) => (b.usedAt || 0) - (a.usedAt || 0)).slice(0, 500);
+        }),
+        db.activityLogs.orderBy('timestamp').reverse().limit(300).toArray().catch(async () => {
+          const all = await db.activityLogs.toArray();
+          return [...all].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).slice(0, 300);
+        }),
         getSettings(),
         getSchedulerDirectoryStatus(SCHEDULER_GLOBAL_OUTPUT_HANDLE_ID),
       ]);
+
+      foldersRef.current = fRaw;
+      schedulesRef.current = s;
+
       setTracks(t);
-      setFolders(f);
-      setPlaylists(p);
-      setGeneratorProfiles(gp);
+      setFolders(fRaw);
+      setPlaylists(pRaw);
+      setGeneratorProfiles(gpRaw);
       setSchedules(s);
       setUsageHistory(u);
       setActivityLogs(l);
       setSettings(cfg);
-      setSchedulerGlobalDirStatus(dirStatus);
+      setSchedulerGlobalDirStatus((prev) =>
+        prev.supported === dirStatus.supported &&
+        prev.hasHandle === dirStatus.hasHandle &&
+        prev.folderName === dirStatus.folderName &&
+        prev.permission === dirStatus.permission
+          ? prev
+          : dirStatus
+      );
+
+      setGeneratorConfig((prev) => {
+        const nextWeights =
+          Object.keys(prev.genreWeights || {}).length > 0
+            ? prev.genreWeights
+            : cfg.genreWeights
+            ? { ...cfg.genreWeights }
+            : {};
+        if (
+          prev.antiRepeatHours === cfg.antiRepeatHours &&
+          prev.artistSeparation === cfg.artistSeparation &&
+          prev.genreWeights === nextWeights
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          antiRepeatHours: cfg.antiRepeatHours,
+          artistSeparation: cfg.artistSeparation,
+          genreWeights: nextWeights,
+        };
+      });
 
       if (isElectronRuntime()) {
-        for (const folder of f) {
+        const nextRegistered = new Map<string, string>();
+        for (const folder of fRaw) {
           if (!isFolderPathPendingConfirmation(folder)) {
-            void registerElectronMusicFolder(
-              folder.id,
-              folder.windowsBasePath,
-              folder.name,
-              folder.role
-            );
+            const sig = `${folder.windowsBasePath}|${folder.name}|${folder.role}`;
+            nextRegistered.set(folder.id, sig);
+            if (registeredElectronFoldersRef.current.get(folder.id) !== sig) {
+              void registerElectronMusicFolder(
+                folder.id,
+                folder.windowsBasePath,
+                folder.name,
+                folder.role
+              );
+            }
           }
         }
+        registeredElectronFoldersRef.current = nextRegistered;
       }
     } catch (err) {
       console.error('Error cargando catálogo inicial:', err);
@@ -336,7 +405,20 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const refreshBridgeStatus = useCallback(async (): Promise<DesktopBridgeStatus> => {
     const st = await desktopBridge.checkConnection(settings.desktopBridgeUrl);
     if (mountedRef.current) {
-      setBridgeStatus(st);
+      setBridgeStatus((prev) => {
+        if (
+          prev &&
+          prev.connected === st.connected &&
+          prev.mode === st.mode &&
+          prev.syncedTracksCount === st.syncedTracksCount &&
+          prev.scheduledTriggersCount === st.scheduledTriggersCount &&
+          prev.syncedAt === st.syncedAt &&
+          prev.message === st.message
+        ) {
+          return prev;
+        }
+        return st;
+      });
     }
     return st;
   }, [settings.desktopBridgeUrl]);
@@ -374,16 +456,41 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [folders, refreshBridgeStatus, schedules, settings, showToast, tracks]
   );
 
-  // Check Windows DesktopBridge presence on startup and keep alive every 30s
+  // Check Windows DesktopBridge presence with smart backoff so standalone browser mode doesn't spam localhost
   useEffect(() => {
     if (isLoading) return;
-    void refreshBridgeStatus();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void refreshBridgeStatus();
+    let cancelled = false;
+    let timerId: number | null = null;
+    let missCount = 0;
+
+    const scheduleNext = (connected: boolean) => {
+      if (cancelled) return;
+      if (connected) {
+        missCount = 0;
+        timerId = window.setTimeout(() => void probe(), 30000);
+      } else {
+        missCount = Math.min(missCount + 1, 3);
+        const delayMs = missCount === 1 ? 120000 : missCount === 2 ? 240000 : 300000;
+        timerId = window.setTimeout(() => void probe(), delayMs);
       }
-    }, 30000);
-    return () => window.clearInterval(timer);
+    };
+
+    const probe = async () => {
+      if (cancelled) return;
+      if (document.visibilityState !== 'visible') {
+        scheduleNext(false);
+        return;
+      }
+      const st = await refreshBridgeStatus();
+      scheduleNext(st.connected);
+    };
+
+    void probe();
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
   }, [isLoading, refreshBridgeStatus]);
 
   // Auto-sync schedules/catalog changes to Windows DesktopBridge while connected
@@ -396,9 +503,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLoading, bridgeStatus?.connected, schedules, settings, folders, tracks.length]);
 
-  const runSchedulerCheckNow = useCallback(async (): Promise<SchedulerCheckSummary> => {
+  const runSchedulerCheckNow = useCallback(async (force = true): Promise<SchedulerCheckSummary> => {
     const summary = await checkDueSchedules();
-    if (mountedRef.current) {
+    if (mountedRef.current && (force || summary.ran > 0)) {
       setLastSchedulerTickAt(Date.now());
     }
     if (summary.ran > 0 && mountedRef.current) {
@@ -468,14 +575,32 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     );
   }, [refreshAll, runSchedulerCheckNow, showToast]);
 
-  const nextScheduledOccurrence = React.useMemo(
+  const nextScheduledOccurrence = useMemo(
     () => computeNextOccurrences(schedules, 1)[0] || null,
     [schedules]
   );
+  const nextOccurrenceRef = useRef(nextScheduledOccurrence);
+  useEffect(() => {
+    nextOccurrenceRef.current = nextScheduledOccurrence;
+    schedulesRef.current = schedules;
+  }, [nextScheduledOccurrence, schedules]);
 
   // Dedicated Web Worker ticker + backup main-thread heartbeat + visibility/focus wakeups
+  // Skips idle IndexedDB polling when there are no enabled schedules or the next run is far away
   useEffect(() => {
     if (isLoading) return;
+
+    const runIdleTick = () => {
+      const activeSchedules = schedulesRef.current;
+      if (!activeSchedules.some((task) => task.enabled)) {
+        return;
+      }
+      const next = nextOccurrenceRef.current;
+      if (next && next.nextDate.getTime() - Date.now() > 15000) {
+        return;
+      }
+      void runSchedulerCheckNow(false);
+    };
 
     void (async () => {
       try {
@@ -486,13 +611,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       } catch {
         // ignore flush startup failures
       }
-      await runSchedulerCheckNow();
+      await runSchedulerCheckNow(true);
     })();
 
     let worker: Worker | null = null;
-    const heartbeatInterval = window.setInterval(() => {
-      void runSchedulerCheckNow();
-    }, 10000);
+    const heartbeatInterval = window.setInterval(runIdleTick, 30000);
 
     if (typeof Worker !== 'undefined') {
       try {
@@ -501,10 +624,10 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         });
         worker.onmessage = (e: MessageEvent<{ type: string }>) => {
           if (e.data?.type === 'tick') {
-            void runSchedulerCheckNow();
+            runIdleTick();
           }
         };
-        worker.postMessage({ type: 'start', intervalMs: 3000 });
+        worker.postMessage({ type: 'start', intervalMs: 10000 });
       } catch {
         // backup heartbeat interval still runs
       }
@@ -512,11 +635,13 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const onWake = () => {
       if (document.visibilityState === 'visible') {
-        void runSchedulerCheckNow();
+        void runSchedulerCheckNow(false);
       }
     };
     const onFocusOrOnline = () => {
-      void runSchedulerCheckNow();
+      if (schedulesRef.current.some((task) => task.enabled)) {
+        void runSchedulerCheckNow(false);
+      }
     };
 
     document.addEventListener('visibilitychange', onWake);
@@ -598,7 +723,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       await rehydrateMissingTrackFiles(targetTracks);
       const electronReadyFolderIds = new Set<string>();
       if (isElectronRuntime()) {
-        for (const f of folders) {
+        for (const f of foldersRef.current) {
           if (!isFolderPathPendingConfirmation(f)) {
             electronReadyFolderIds.add(f.id);
           }
@@ -876,6 +1001,8 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     audioAnalyzer.cancel();
   }, []);
 
+  const deducingGenresRef = useRef(false);
+
   const setArtistVoiceOverride = useCallback(
     async (artist: string, voiceType: VoiceType | null): Promise<number> => {
       const artistNorm = normalizeText(artist);
@@ -886,145 +1013,235 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const saved = await saveSettings({ artistVoices: nextVoices });
       setSettings(saved);
 
-      const allTracks = await db.tracks.toArray();
       const now = Date.now();
-      const toUpdate = allTracks.filter((t) => normalizeText(t.artist) === artistNorm);
-      if (toUpdate.length > 0) {
-        await db.tracks.bulkPut(
-          toUpdate.map((t) => ({
-            ...t,
-            voiceType,
-            voiceEstimated: false,
-            updatedAt: now,
-          }))
+      const matchedTracks = await db.tracks
+        .filter((t) => normalizeText(t.artist) === artistNorm)
+        .toArray();
+
+      if (matchedTracks.length > 0) {
+        const updatedRows = matchedTracks.map((t) => ({
+          ...t,
+          voiceType,
+          voiceEstimated: false,
+          updatedAt: now,
+        }));
+        const matchedIds = new Set(updatedRows.map((t) => t.id));
+        setTracks((prev) =>
+          prev.map((t) =>
+            matchedIds.has(t.id)
+              ? { ...t, voiceType, voiceEstimated: false, updatedAt: now }
+              : t
+          )
         );
+        for (let i = 0; i < updatedRows.length; i += 500) {
+          await db.tracks.bulkPut(updatedRows.slice(i, i + 500));
+        }
+        return updatedRows.length;
       }
-      await refreshAll();
-      return toUpdate.length;
+
+      return 0;
     },
-    [refreshAll]
+    []
   );
 
   const setTrackPreference = useCallback(
     async (trackId: string, preference: TrackPreference): Promise<void> => {
+      const now = Date.now();
+      setTracks((prev) =>
+        prev.map((t) => (t.id === trackId ? { ...t, preference, updatedAt: now } : t))
+      );
       await db.tracks.update(trackId, {
         preference,
-        updatedAt: Date.now(),
+        updatedAt: now,
       });
-      await refreshAll();
     },
-    [refreshAll]
+    []
   );
 
   const deduceMissingGenresNow = useCallback(async (): Promise<number> => {
-    const allTracks = await db.tracks.toArray();
-    const candidates = allTracks.filter(
-      (t) => !t.isSpotFolder && (t.genre === 'Desconocido' || !t.genre || t.genreEstimated)
-    );
-    if (candidates.length === 0) {
-      showToast('info', 'No hay canciones sin género o pendientes de deducción.');
+    if (deducingGenresRef.current) {
+      showToast('info', 'La deducción de géneros ya está en curso...');
       return 0;
     }
-
-    const updated: TrackRecord[] = [];
-    const now = Date.now();
-    for (const track of candidates) {
-      const inferred = deduceGenreBySimilarity(track, allTracks);
-      if (inferred) {
-        updated.push({
-          ...track,
-          genre: inferred.genre,
-          genreEstimated: true,
-          updatedAt: now,
-        });
+    deducingGenresRef.current = true;
+    try {
+      const allTracks = await db.tracks.toArray();
+      const candidates = allTracks.filter(
+        (t) => !t.isSpotFolder && (t.genre === 'Desconocido' || !t.genre || t.genreEstimated)
+      );
+      if (candidates.length === 0) {
+        showToast('info', 'No hay canciones sin género o pendientes de deducción.');
+        return 0;
       }
-    }
 
-    if (updated.length > 0) {
-      await db.tracks.bulkPut(updated);
-      await db.activityLogs.add({
-        id: `log_genre_infer_${now}`,
-        timestamp: now,
-        category: 'analysis',
-        level: 'success',
-        title: `Deducción de géneros por similitud acústica (${updated.length} temas)`,
-        detail: `Se dedujo automáticamente el género comparando BPM, energía y brillo con pistas etiquetadas del catálogo.`,
-      });
-      await refreshAll();
-      showToast(
-        'success',
-        `Se dedujo el género en ${updated.length} tema(s) por parecido acústico (marcados con ≈).`
-      );
-    } else {
-      showToast(
-        'warning',
-        'No se encontraron suficientes pistas etiquetadas con análisis de audio para deducir géneros.'
-      );
-    }
-    return updated.length;
-  }, [refreshAll, showToast]);
+      const labeledPool = buildLabeledGenreReferencePool(allTracks, 1200);
+      if (labeledPool.length === 0) {
+        showToast(
+          'warning',
+          'No se encontraron suficientes pistas etiquetadas con análisis de audio para deducir géneros.'
+        );
+        return 0;
+      }
 
-  return (
-    <StudioContext.Provider
-      value={{
-        activeModule,
-        setActiveModule,
-        tracks,
-        folders,
-        playlists,
-        generatorProfiles,
-        schedules,
-        usageHistory,
-        activityLogs,
-        settings,
-        isLoading,
-        scanProgress,
-        analysisProgress,
-        pendingGeneratorTrackIds,
-        setPendingGeneratorTrackIds,
-        editingPlaylist,
-        setEditingPlaylist,
-        generatorConfig,
-        setGeneratorConfig,
-        generatorPreviewItems,
-        setGeneratorPreviewItems,
-        generatorWarnings,
-        setGeneratorWarnings,
-        generatorEditingId,
-        setGeneratorEditingId,
-        selectedRadioBossPlaylistId,
-        setSelectedRadioBossPlaylistId,
-        needsAudioRelink,
-        setNeedsAudioRelink,
-        schedulerGlobalDirStatus,
-        lastSchedulerTickAt,
-        nextScheduledOccurrence,
-        runSchedulerCheckNow,
-        authorizeSchedulerDiskAndFlush,
-        bridgeStatus,
-        syncingBridge,
-        refreshBridgeStatus,
-        syncDesktopBridgeNow,
-        toast,
-        showToast,
-        refreshAll,
-        updateSettings,
-        importFolderViaPicker,
-        importFilesViaInput,
-        cancelScan,
-        startBatchAnalysis,
-        startBackgroundPendingAnalysis,
-        pauseAnalysis,
-        resumeAnalysis,
-        cancelAnalysis,
-        setArtistVoiceOverride,
-        setTrackPreference,
-        deduceMissingGenresNow,
-      }}
-    >
-      {children}
-    </StudioContext.Provider>
+      const updated: TrackRecord[] = [];
+      const updatedMap = new Map<string, TrackRecord>();
+      const now = Date.now();
+
+      for (let i = 0; i < candidates.length; i++) {
+        const track = candidates[i];
+        const inferred = deduceGenreBySimilarity(track, labeledPool, true);
+        if (inferred) {
+          const nextTrack: TrackRecord = {
+            ...track,
+            genre: inferred.genre,
+            genreEstimated: true,
+            updatedAt: now,
+          };
+          updated.push(nextTrack);
+          updatedMap.set(track.id, nextTrack);
+        }
+        // Yield periodically so the UI stays responsive on large radio catalogs
+        if ((i + 1) % 60 === 0) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        }
+      }
+
+      if (updated.length > 0) {
+        for (let i = 0; i < updated.length; i += 500) {
+          await db.tracks.bulkPut(updated.slice(i, i + 500));
+        }
+        const logEntry: ActivityLogEntry = {
+          id: `log_genre_infer_${now}`,
+          timestamp: now,
+          category: 'analysis',
+          level: 'success',
+          title: `Deducción de géneros por similitud acústica (${updated.length} temas)`,
+          detail: `Se dedujo automáticamente el género comparando BPM, energía y brillo con pistas etiquetadas del catálogo.`,
+        };
+        await db.activityLogs.add(logEntry);
+        setTracks((prev) => prev.map((t) => updatedMap.get(t.id) ?? t));
+        setActivityLogs((prev) => [logEntry, ...prev].slice(0, 300));
+        showToast(
+          'success',
+          `Se dedujo el género en ${updated.length} tema(s) por parecido acústico (marcados con ≈).`
+        );
+      } else {
+        showToast(
+          'warning',
+          'No se encontraron suficientes pistas etiquetadas con análisis de audio para deducir géneros.'
+        );
+      }
+      return updated.length;
+    } finally {
+      deducingGenresRef.current = false;
+    }
+  }, [showToast]);
+
+  const contextValue = useMemo<StudioContextValue>(
+    () => ({
+      activeModule,
+      setActiveModule,
+      tracks,
+      folders,
+      playlists,
+      generatorProfiles,
+      schedules,
+      usageHistory,
+      activityLogs,
+      settings,
+      isLoading,
+      scanProgress,
+      analysisProgress,
+      pendingGeneratorTrackIds,
+      setPendingGeneratorTrackIds,
+      editingPlaylist,
+      setEditingPlaylist,
+      generatorConfig,
+      setGeneratorConfig,
+      generatorPreviewItems,
+      setGeneratorPreviewItems,
+      generatorWarnings,
+      setGeneratorWarnings,
+      generatorEditingId,
+      setGeneratorEditingId,
+      selectedRadioBossPlaylistId,
+      setSelectedRadioBossPlaylistId,
+      needsAudioRelink,
+      setNeedsAudioRelink,
+      schedulerGlobalDirStatus,
+      lastSchedulerTickAt,
+      nextScheduledOccurrence,
+      runSchedulerCheckNow,
+      authorizeSchedulerDiskAndFlush,
+      bridgeStatus,
+      syncingBridge,
+      refreshBridgeStatus,
+      syncDesktopBridgeNow,
+      toast,
+      showToast,
+      refreshAll,
+      updateSettings,
+      importFolderViaPicker,
+      importFilesViaInput,
+      cancelScan,
+      startBatchAnalysis,
+      startBackgroundPendingAnalysis,
+      pauseAnalysis,
+      resumeAnalysis,
+      cancelAnalysis,
+      setArtistVoiceOverride,
+      setTrackPreference,
+      deduceMissingGenresNow,
+    }),
+    [
+      activeModule,
+      tracks,
+      folders,
+      playlists,
+      generatorProfiles,
+      schedules,
+      usageHistory,
+      activityLogs,
+      settings,
+      isLoading,
+      scanProgress,
+      analysisProgress,
+      pendingGeneratorTrackIds,
+      editingPlaylist,
+      generatorConfig,
+      generatorPreviewItems,
+      generatorWarnings,
+      generatorEditingId,
+      selectedRadioBossPlaylistId,
+      needsAudioRelink,
+      schedulerGlobalDirStatus,
+      lastSchedulerTickAt,
+      nextScheduledOccurrence,
+      runSchedulerCheckNow,
+      authorizeSchedulerDiskAndFlush,
+      bridgeStatus,
+      syncingBridge,
+      refreshBridgeStatus,
+      syncDesktopBridgeNow,
+      toast,
+      showToast,
+      refreshAll,
+      updateSettings,
+      importFolderViaPicker,
+      importFilesViaInput,
+      cancelScan,
+      startBatchAnalysis,
+      startBackgroundPendingAnalysis,
+      pauseAnalysis,
+      resumeAnalysis,
+      cancelAnalysis,
+      setArtistVoiceOverride,
+      setTrackPreference,
+      deduceMissingGenresNow,
+    ]
   );
+
+  return <StudioContext.Provider value={contextValue}>{children}</StudioContext.Provider>;
 };
 
 export function useStudio(): StudioContextValue {

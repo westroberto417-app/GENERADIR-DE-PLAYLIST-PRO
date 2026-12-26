@@ -793,6 +793,7 @@ export const GeneratorModule: React.FC = () => {
       mode: prev.mode,
       noRepeatTracks: prev.noRepeatTracks,
       noRepeatArtists: prev.noRepeatArtists,
+      noRepeatAlbums: prev.noRepeatAlbums,
       progressiveCurve: prev.progressiveCurve,
       voiceWeights: prev.voiceWeights,
       intelligence: prev.intelligence,
@@ -1980,7 +1981,7 @@ export const GeneratorModule: React.FC = () => {
                 <label className="flex items-start gap-2 text-slate-200 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={Boolean(config.noRepeatArtists)}
+                    checked={config.noRepeatArtists !== false}
                     onChange={(e) =>
                       setConfig((c) => ({ ...c, noRepeatArtists: e.target.checked }))
                     }
@@ -1989,7 +1990,24 @@ export const GeneratorModule: React.FC = () => {
                   <span>
                     <strong className="font-medium">No repetir cantantes / artistas</strong>
                     <span className="block text-[11px] text-slate-400">
-                      Incluye como máximo 1 canción por cantante en toda la playlist generada.
+                      Incluye como máximo 1 canción por cantante en toda la playlist generada (detecta duetos y feat.).
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2 text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={config.noRepeatAlbums !== false}
+                    onChange={(e) =>
+                      setConfig((c) => ({ ...c, noRepeatAlbums: e.target.checked }))
+                    }
+                    className="accent-cyan-500 mt-0.5"
+                  />
+                  <span>
+                    <strong className="font-medium">No repetir producción / álbum</strong>
+                    <span className="block text-[11px] text-slate-400">
+                      Evita mezclar dos canciones del mismo disco o producción en la misma hora, incluso al alternar voces.
                     </span>
                   </span>
                 </label>
@@ -2013,7 +2031,7 @@ export const GeneratorModule: React.FC = () => {
                 <div>
                   <label className="block text-slate-400 mb-1">Separación si repite cantante</label>
                   <select
-                    disabled={Boolean(config.noRepeatArtists)}
+                    disabled={config.noRepeatArtists !== false}
                     value={config.artistSeparation}
                     onChange={(e) =>
                       setConfig((c) => ({ ...c, artistSeparation: Number(e.target.value) }))
@@ -2024,22 +2042,26 @@ export const GeneratorModule: React.FC = () => {
                     <option value={1}>No consecutivos (1)</option>
                     <option value={2}>Mínimo 2 pistas</option>
                     <option value={3}>Mínimo 3 pistas</option>
-                    <option value={5}>Mínimo 5 pistas</option>
+                    <option value={4}>Mínimo 4 pistas</option>
+                    <option value={6}>Mínimo 6 pistas</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-slate-400 mb-1">Separación mismo álbum</label>
+                  <label className="block text-slate-400 mb-1">Separación si repite álbum</label>
                   <select
-                    value={config.albumSeparation ?? 1}
+                    disabled={config.noRepeatAlbums !== false}
+                    value={config.albumSeparation ?? 4}
                     onChange={(e) =>
                       setConfig((c) => ({ ...c, albumSeparation: Number(e.target.value) }))
                     }
-                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-1.5 text-slate-100"
+                    className="w-full rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-1.5 text-slate-100 disabled:opacity-45"
                   >
                     <option value={0}>Sin restricción</option>
                     <option value={1}>No consecutivos (1)</option>
                     <option value={2}>Mínimo 2 pistas</option>
                     <option value={3}>Mínimo 3 pistas</option>
+                    <option value={4}>Mínimo 4 pistas</option>
+                    <option value={6}>Mínimo 6 pistas</option>
                   </select>
                 </div>
                 <div>

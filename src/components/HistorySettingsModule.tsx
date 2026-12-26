@@ -5,6 +5,7 @@ import {
   Cpu,
   Database,
   Download,
+  ExternalLink,
   FolderSync,
   HardDrive,
   History,
@@ -22,10 +23,13 @@ import {
   db,
   exportFullBackup,
   importFullBackup,
+  parseBackupJsonText,
+  readTextFileSafely,
   type StudioBackupPayload,
 } from '../db/database';
 import { useStudio } from '../context/StudioContext';
 import { desktopBridge, type DesktopBridgeStatus } from '../services/desktopBridge';
+import { isElectronRuntime, setElectronOutputFolder } from '../services/electronNativeDisk';
 import { verifyAndRelinkFolder } from '../services/fileAccessService';
 import {
   getOfflineReadinessStatus,
@@ -36,6 +40,7 @@ import { downloadTextFile, normalizeWindowsFolderPath } from '../services/radiob
 import {
   buildDesktopBridgePyScript,
   buildExeInstallerBat,
+  buildStandaloneWindowBat,
   buildStartBridgeBat,
   buildStartupInstallerBat,
 } from '../services/windowsBridgeKit';
@@ -115,7 +120,7 @@ export const HistorySettingsModule: React.FC = () => {
 
   useEffect(() => {
     setForm(settings);
-    setGenreInput(settings.customGenres.join(', '));
+    setGenreInput(Array.isArray(settings.customGenres) ? settings.customGenres.join(', ') : '');
   }, [settings]);
 
   useEffect(() => {
@@ -211,13 +216,20 @@ export const HistorySettingsModule: React.FC = () => {
 
   const handleRestoreBackup = async (file: File) => {
     try {
-      const raw = await file.text();
-      const parsed = JSON.parse(raw) as StudioBackupPayload;
+      const raw = await readTextFileSafely(file);
+      const parsed = parseBackupJsonText(raw);
       const res = await importFullBackup(parsed);
+      if (isElectronRuntime() && res.settings.schedulerOutputWindowsPath) {
+        await setElectronOutputFolder(res.settings.schedulerOutputWindowsPath, { scope: 'global' });
+      }
+      setForm(res.settings);
+      setGenreInput(
+        Array.isArray(res.settings.customGenres) ? res.settings.customGenres.join(', ') : ''
+      );
       await refreshAll();
       showToast(
         'success',
-        `Respaldo restaurado: ${res.tracks} canciones, ${res.playlists} playlists, ${res.schedules} tareas.`
+        `Respaldo y configuración restaurados: ${res.tracks} canciones, ${res.folders} carpetas, ${res.playlists} playlists, ${res.schedules} tareas.`
       );
     } catch (err) {
       showToast(
@@ -407,13 +419,17 @@ export const HistorySettingsModule: React.FC = () => {
       <input
         ref={restoreInputRef}
         type="file"
-        accept=".json,application/json"
+        accept=".json,.txt,application/json,text/plain"
         className="hidden"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) {
-            handleRestoreBackup(file);
-            e.target.value = '';
+        onChange={async (e) => {
+          const inputEl = e.currentTarget;
+          const file = inputEl.files?.[0];
+          try {
+            if (file) {
+              await handleRestoreBackup(file);
+            }
+          } finally {
+            inputEl.value = '';
           }
         }}
       />
@@ -835,22 +851,47 @@ export const HistorySettingsModule: React.FC = () => {
             </div>
           </div>
 
-          {/* Offline Independence & Local PWA Storage + Windows Update Guide */}
+          {/* Offline Independence & Local PWA Storage + Autonomous Launch */}
           <div className="rounded-xl border border-slate-800/80 bg-[#101726] p-5 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2 flex-wrap">
                   <WifiOff className="w-4 h-4 text-emerald-400" />
-                  <span>Independencia de Internet, Versión y Actualización Windows</span>
+                  <span>Modo Independiente, Offline y Actualización Windows</span>
                   <span className="rounded border border-cyan-500/40 bg-cyan-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-cyan-200">
                     v1.1.0
                   </span>
                 </h3>
                 <p className="text-slate-400">
-                  Tipografías, motor DSP Web Audio, analizador en Web Workers, generador inteligente, programador automático, exportación RadioBOSS y base IndexedDB se ejecutan localmente sin servidores externos.
+                  Tipografías, motor DSP Web Audio, analizador en Web Workers, generador inteligente, programador automático, exportación RadioBOSS y base IndexedDB trabajan localmente sin abrir Google AI Studio ni depender de servidores externos.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const currentOrigin =
+                      typeof window !== 'undefined' &&
+                      /^https?:\/\//i.test(window.location.origin) &&
+                      !/127\.0\.0\.1|localhost|^ais-dev-/i.test(window.location.hostname)
+                        ? `${window.location.origin}/`
+                        : '';
+                    void downloadTextFile(
+                      'Abrir_App_Independiente.bat',
+                      buildStandaloneWindowBat(currentOrigin),
+                      'text/plain;charset=utf-8'
+                    );
+                    showToast(
+                      'success',
+                      'Lanzador Abrir_App_Independiente.bat descargado. Colócalo en tu escritorio para abrir la app directamente sin Google AI Studio.'
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25 cursor-pointer"
+                  title="Descarga un acceso directo para Windows que abre la app en ventana independiente o inicia tu .EXE si está instalado"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-indigo-300" />
+                  Lanzador Windows (.bat)
+                </button>
                 <button
                   type="button"
                   disabled={updatingWebApp}
@@ -875,17 +916,17 @@ export const HistorySettingsModule: React.FC = () => {
 
             <div className="rounded-lg border border-violet-500/30 bg-violet-500/5 p-3 text-xs text-slate-300 space-y-1.5">
               <p className="font-semibold text-violet-200">
-                Cómo actualizar tu aplicación instalada en Windows (.EXE):
+                Ejecutar de forma autónoma sin abrir Google AI Studio:
               </p>
               <ol className="list-decimal list-inside space-y-1 text-slate-300">
                 <li>
-                  En Google AI Studio, haz clic en el botón superior <strong>Download app</strong> (icono de descarga) para bajar el ZIP más reciente del proyecto.
+                  <strong>Opción rápida (PWA o Lanzador):</strong> abre la app publicada en Edge o Chrome e instálala con <strong>Instalar App</strong>, o descarga <span className="font-mono text-indigo-200">Abrir_App_Independiente.bat</span> en tu escritorio para abrirla en ventana propia sin pestañas.
                 </li>
                 <li>
-                  Descomprime ese ZIP nuevo en una <strong>carpeta limpia</strong> (sin mezclar con descargas viejas) y cierra tu app de Windows si estaba abierta.
+                  <strong>Opción 100% nativa offline (.EXE):</strong> descarga el ZIP actualizado del proyecto, descomprímelo en una carpeta limpia y ejecuta <span className="font-mono text-violet-200">Crear_Instalador_EXE.bat</span> para generar <span className="font-mono text-emerald-300">SMART PLAYLIST AI STUDIO Setup 1.1.0.exe</span> en <span className="font-mono text-slate-200">dist-electron</span>.
                 </li>
                 <li>
-                  Haz doble clic en <span className="font-mono text-violet-200">Crear_Instalador_EXE.bat</span> dentro de la carpeta descomprimida y ejecuta el nuevo <span className="font-mono text-emerald-300">SMART PLAYLIST AI STUDIO Setup 1.1.0.exe</span> en <span className="font-mono text-slate-200">dist-electron</span>. Tus carpetas, voces, pesos y programación se conservan automáticamente.
+                  Una vez instalada en Windows o como PWA, la app se abre directamente desde tu escritorio con tus carpetas, voces, pesos, programaciones y reglas guardadas localmente.
                 </li>
               </ol>
             </div>

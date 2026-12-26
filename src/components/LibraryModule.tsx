@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckSquare,
@@ -51,6 +51,8 @@ type SortField =
   | 'size';
 
 const ROW_HEIGHT = 48;
+const MAX_ARTIST_DROPDOWN_OPTIONS = 300;
+const FAST_COLLATOR = new Intl.Collator('es', { sensitivity: 'base', numeric: true });
 
 export const LibraryModule: React.FC = () => {
   const {
@@ -132,6 +134,23 @@ export const LibraryModule: React.FC = () => {
 
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(520);
+  const scrollRafRef = useRef<number | null>(null);
+  const [isDeducingGenres, setIsDeducingGenres] = useState(false);
+  const [isVerifyingAccess, setIsVerifyingAccess] = useState(false);
+
+  const deferredSearch = useDeferredValue(search);
+  const deferredGenre = useDeferredValue(genreFilter);
+  const deferredArtist = useDeferredValue(artistFilter);
+  const deferredDecade = useDeferredValue(decadeFilter);
+  const deferredVoice = useDeferredValue(voiceFilter);
+  const deferredPref = useDeferredValue(prefFilter);
+  const deferredDuration = useDeferredValue(durationFilter);
+  const deferredOnlyDup = useDeferredValue(onlyDuplicates);
+  const deferredOnlyInc = useDeferredValue(onlyIncomplete);
+  const deferredOnlyInacc = useDeferredValue(onlyInaccessible);
+  const deferredShowSpots = useDeferredValue(showSpots);
+  const deferredSortField = useDeferredValue(sortField);
+  const deferredSortAsc = useDeferredValue(sortAsc);
 
   useEffect(() => {
     const el = listContainerRef.current;
@@ -144,10 +163,40 @@ export const LibraryModule: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    const closeMenu = () => setContextMenu(null);
-    window.addEventListener('click', closeMenu);
-    return () => window.removeEventListener('click', closeMenu);
+    const closeMenus = () => {
+      setContextMenu(null);
+      setShowColumnsMenu(false);
+    };
+    window.addEventListener('click', closeMenus);
+    return () => window.removeEventListener('click', closeMenus);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setScrollTop(0);
+    if (listContainerRef.current) {
+      listContainerRef.current.scrollTop = 0;
+    }
+  }, [
+    deferredSearch,
+    deferredGenre,
+    deferredArtist,
+    deferredDecade,
+    deferredVoice,
+    deferredPref,
+    deferredDuration,
+    deferredOnlyDup,
+    deferredOnlyInc,
+    deferredOnlyInacc,
+    deferredShowSpots,
+  ]);
 
   const duplicateKeysMap = useMemo(() => {
     const map = new Map<string, TrackRecord[]>();
@@ -159,66 +208,96 @@ export const LibraryModule: React.FC = () => {
     return map;
   }, [tracks]);
 
+  const hasPendingAnalysis = useMemo(
+    () => tracks.some((t) => !t.isSpotFolder && t.analysisStatus === 'pending'),
+    [tracks]
+  );
+
+  const spotsFolderCount = useMemo(
+    () => folders.filter((f) => f.role === 'spots').length,
+    [folders]
+  );
+
   const filterOptions = useMemo(() => {
     const genres = new Set<string>();
-    const artists = new Set<string>();
+    const artistCounts = new Map<string, number>();
     const decades = new Set<string>();
     for (const t of tracks) {
       if (t.genre) genres.add(t.genre);
-      if (t.artist) artists.add(t.artist);
+      if (t.artist) artistCounts.set(t.artist, (artistCounts.get(t.artist) || 0) + 1);
       if (t.decade) decades.add(t.decade);
     }
+
+    const totalArtists = artistCounts.size;
+    let artists: string[];
+    if (totalArtists <= MAX_ARTIST_DROPDOWN_OPTIONS) {
+      artists = Array.from(artistCounts.keys()).sort(FAST_COLLATOR.compare);
+    } else {
+      // Keep native <select> fast on huge libraries by listing the top artists by track count
+      artists = Array.from(artistCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, MAX_ARTIST_DROPDOWN_OPTIONS)
+        .map(([name]) => name)
+        .sort(FAST_COLLATOR.compare);
+    }
+
     return {
-      genres: Array.from(genres).sort(),
-      artists: Array.from(artists).sort(),
-      decades: Array.from(decades).sort(),
+      genres: Array.from(genres).sort(FAST_COLLATOR.compare),
+      artists,
+      totalArtists,
+      artistsTruncated: totalArtists > MAX_ARTIST_DROPDOWN_OPTIONS,
+      decades: Array.from(decades).sort(FAST_COLLATOR.compare),
     };
   }, [tracks]);
 
   const filteredTracks = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     const list = tracks.filter((t) => {
-      if (!showSpots && t.isSpotFolder) return false;
+      if (!deferredShowSpots && t.isSpotFolder) return false;
       if (q) {
-        const hay = `${t.title} ${t.artist} ${t.album} ${t.genre} ${t.relativePath}`.toLowerCase();
+        const hay = `${t.title || ''} ${t.artist || ''} ${t.album || ''} ${t.genre || ''} ${t.relativePath || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
-      if (genreFilter && t.genre !== genreFilter) return false;
-      if (artistFilter && t.artist !== artistFilter) return false;
-      if (decadeFilter && t.decade !== decadeFilter) return false;
-      if (voiceFilter === 'none') {
+      if (deferredGenre && t.genre !== deferredGenre) return false;
+      if (deferredArtist && t.artist !== deferredArtist) return false;
+      if (deferredDecade && t.decade !== deferredDecade) return false;
+      if (deferredVoice === 'none') {
         if (t.voiceType) return false;
-      } else if (voiceFilter && t.voiceType !== voiceFilter) {
+      } else if (deferredVoice && t.voiceType !== deferredVoice) {
         return false;
       }
-      if (prefFilter) {
+      if (deferredPref) {
         const p = t.preference || 'normal';
-        if (p !== prefFilter) return false;
+        if (p !== deferredPref) return false;
       }
-      if (durationFilter === 'short' && t.duration >= 180) return false;
-      if (durationFilter === 'medium' && (t.duration < 180 || t.duration > 300)) return false;
-      if (durationFilter === 'long' && t.duration <= 300) return false;
+      if (deferredDuration === 'short' && t.duration >= 180) return false;
+      if (deferredDuration === 'medium' && (t.duration < 180 || t.duration > 300)) return false;
+      if (deferredDuration === 'long' && t.duration <= 300) return false;
 
-      if (onlyDuplicates) {
+      if (deferredOnlyDup) {
         const group = duplicateKeysMap.get(t.duplicateKey);
         if (!group || group.length < 2) return false;
       }
-      if (onlyIncomplete) {
+      if (deferredOnlyInc) {
         const incomplete =
+          !t.artist ||
           t.artist === 'Desconocido' ||
+          !t.genre ||
           t.genre === 'Desconocido' ||
           !t.year ||
           t.bpm === null;
         if (!incomplete) return false;
       }
-      if (onlyInaccessible && t.accessible) return false;
+      if (deferredOnlyInacc && t.accessible) return false;
       return true;
     });
 
+    const dir = deferredSortAsc ? 1 : -1;
+    const prefRank = (p?: TrackPreference) => (p === 'favorite' ? 0 : p === 'never' ? 2 : 1);
+
     list.sort((a, b) => {
       let cmp = 0;
-      const prefRank = (p?: TrackPreference) => (p === 'favorite' ? 0 : p === 'never' ? 2 : 1);
-      switch (sortField) {
+      switch (deferredSortField) {
         case 'preference':
           cmp = prefRank(a.preference) - prefRank(b.preference);
           break;
@@ -226,25 +305,25 @@ export const LibraryModule: React.FC = () => {
           cmp = (a.trackNumber ?? 999) - (b.trackNumber ?? 999);
           break;
         case 'title':
-          cmp = a.title.localeCompare(b.title);
+          cmp = FAST_COLLATOR.compare(a.title || '', b.title || '');
           break;
         case 'artist':
-          cmp = a.artist.localeCompare(b.artist);
+          cmp = FAST_COLLATOR.compare(a.artist || '', b.artist || '');
           break;
         case 'voice':
-          cmp = (a.voiceType || 'zzz').localeCompare(b.voiceType || 'zzz');
+          cmp = FAST_COLLATOR.compare(a.voiceType || 'zzz', b.voiceType || 'zzz');
           break;
         case 'album':
-          cmp = a.album.localeCompare(b.album);
+          cmp = FAST_COLLATOR.compare(a.album || '', b.album || '');
           break;
         case 'genre':
-          cmp = a.genre.localeCompare(b.genre);
+          cmp = FAST_COLLATOR.compare(a.genre || '', b.genre || '');
           break;
         case 'year':
           cmp = (a.year ?? 0) - (b.year ?? 0);
           break;
         case 'duration':
-          cmp = a.duration - b.duration;
+          cmp = (a.duration || 0) - (b.duration || 0);
           break;
         case 'bpm':
           cmp = (a.bpm ?? 0) - (b.bpm ?? 0);
@@ -256,32 +335,32 @@ export const LibraryModule: React.FC = () => {
           cmp = (a.brightness ?? 0) - (b.brightness ?? 0);
           break;
         case 'extension':
-          cmp = a.extension.localeCompare(b.extension);
+          cmp = FAST_COLLATOR.compare(a.extension || '', b.extension || '');
           break;
         case 'size':
-          cmp = a.size - b.size;
+          cmp = (a.size || 0) - (b.size || 0);
           break;
       }
-      return sortAsc ? cmp : -cmp;
+      return cmp * dir;
     });
 
     return list;
   }, [
     tracks,
-    showSpots,
-    search,
-    genreFilter,
-    artistFilter,
-    decadeFilter,
-    voiceFilter,
-    prefFilter,
-    durationFilter,
-    onlyDuplicates,
-    onlyIncomplete,
-    onlyInaccessible,
+    deferredShowSpots,
+    deferredSearch,
+    deferredGenre,
+    deferredArtist,
+    deferredDecade,
+    deferredVoice,
+    deferredPref,
+    deferredDuration,
+    deferredOnlyDup,
+    deferredOnlyInc,
+    deferredOnlyInacc,
     duplicateKeysMap,
-    sortField,
-    sortAsc,
+    deferredSortField,
+    deferredSortAsc,
   ]);
 
   const handleSort = (field: SortField) => {
@@ -350,16 +429,32 @@ export const LibraryModule: React.FC = () => {
   };
 
   const handleVerifyAccessibility = async () => {
-    const res = await verifyAllFoldersAccessibility();
-    await refreshAll();
-    const relinkMsg =
-      res.needsSessionRelinkFolders > 0
-        ? ` · ${res.needsSessionRelinkFolders} carpeta(s) requieren re-importar solo si deseas analizar PCM`
-        : '';
-    showToast(
-      res.inaccessible > 0 ? 'warning' : 'success',
-      `Verificación: ${res.verified} accesibles, ${res.inaccessible} faltantes${relinkMsg}.`
-    );
+    if (isVerifyingAccess) return;
+    setIsVerifyingAccess(true);
+    try {
+      const res = await verifyAllFoldersAccessibility();
+      await refreshAll();
+      const relinkMsg =
+        res.needsSessionRelinkFolders > 0
+          ? ` · ${res.needsSessionRelinkFolders} carpeta(s) requieren re-importar solo si deseas analizar PCM`
+          : '';
+      showToast(
+        res.inaccessible > 0 ? 'warning' : 'success',
+        `Verificación: ${res.verified} accesibles, ${res.inaccessible} faltantes${relinkMsg}.`
+      );
+    } finally {
+      setIsVerifyingAccess(false);
+    }
+  };
+
+  const handleDeduceMissingGenres = async () => {
+    if (isDeducingGenres) return;
+    setIsDeducingGenres(true);
+    try {
+      await deduceMissingGenresNow();
+    } finally {
+      setIsDeducingGenres(false);
+    }
   };
 
   const requestCleanInaccessible = () => {
@@ -525,11 +620,17 @@ export const LibraryModule: React.FC = () => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
     const now = Date.now();
-    await Promise.all(ids.map((id) => db.tracks.update(id, { preference: pref, updatedAt: now })));
+    const idSet = new Set(ids);
+    const updatedRows = tracks
+      .filter((t) => idSet.has(t.id))
+      .map((t) => ({ ...t, preference: pref, updatedAt: now }));
+    for (let i = 0; i < updatedRows.length; i += 500) {
+      await db.tracks.bulkPut(updatedRows.slice(i, i + 500));
+    }
     await refreshAll();
     showToast(
       'success',
-      `${ids.length} tema(s) marcados como ${
+      `${updatedRows.length} tema(s) marcados como ${
         pref === 'favorite' ? '★ Favoritos' : pref === 'never' ? '🚫 Nunca' : 'Normal'
       }.`
     );
@@ -629,7 +730,7 @@ export const LibraryModule: React.FC = () => {
           <button
             type="button"
             onClick={() => void startBackgroundPendingAnalysis()}
-            disabled={!tracks.some((t) => !t.isSpotFolder && t.analysisStatus === 'pending')}
+            disabled={!hasPendingAnalysis}
             className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/15 px-3 py-2 text-xs font-medium text-violet-200 hover:bg-violet-500/25 disabled:opacity-40 cursor-pointer"
             title="Extrae metadatos, género y BPM en segundo plano para las pistas pendientes"
           >
@@ -638,12 +739,13 @@ export const LibraryModule: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => void deduceMissingGenresNow()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 cursor-pointer"
+            disabled={isDeducingGenres}
+            onClick={() => void handleDeduceMissingGenres()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50 cursor-pointer"
             title="Deduce el género de temas sin etiqueta por su similitud acústica (BPM, energía y brillo)"
           >
-            <Wand2 className="w-3.5 h-3.5 text-cyan-400" />
-            Deducir géneros IA
+            <Wand2 className={`w-3.5 h-3.5 text-cyan-400 ${isDeducingGenres ? 'animate-spin' : ''}`} />
+            {isDeducingGenres ? 'Deduciendo géneros...' : 'Deducir géneros IA'}
           </button>
           <button
             type="button"
@@ -660,11 +762,12 @@ export const LibraryModule: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={handleVerifyAccessibility}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/70 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer"
+            disabled={isVerifyingAccess}
+            onClick={() => void handleVerifyAccessibility()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/70 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
           >
-            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-            Verificar acceso
+            <ShieldCheck className={`w-3.5 h-3.5 text-emerald-400 ${isVerifyingAccess ? 'animate-pulse' : ''}`} />
+            {isVerifyingAccess ? 'Verificando...' : 'Verificar acceso'}
           </button>
           <button
             type="button"
@@ -682,7 +785,7 @@ export const LibraryModule: React.FC = () => {
             <RefreshCw className="w-3.5 h-3.5 text-amber-400" />
             Sel. duplicados
           </button>
-          <div className="relative">
+          <div className="relative" onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
               onClick={() => setShowColumnsMenu((v) => !v)}
@@ -901,9 +1004,21 @@ export const LibraryModule: React.FC = () => {
             <select
               value={artistFilter}
               onChange={(e) => setArtistFilter(e.target.value)}
-              className="rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-1.5 text-xs text-slate-300"
+              className="rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-1.5 text-xs text-slate-300 max-w-[220px]"
+              title={
+                filterOptions.artistsTruncated
+                  ? `Mostrando los ${MAX_ARTIST_DROPDOWN_OPTIONS} artistas con más temas de ${filterOptions.totalArtists}. Usa el buscador para otros artistas.`
+                  : 'Filtrar por artista'
+              }
             >
-              <option value="">Todos los artistas</option>
+              <option value="">
+                {filterOptions.artistsTruncated
+                  ? `Top ${MAX_ARTIST_DROPDOWN_OPTIONS} artistas (${filterOptions.totalArtists.toLocaleString()} total)`
+                  : 'Todos los artistas'}
+              </option>
+              {artistFilter && !filterOptions.artists.includes(artistFilter) && (
+                <option value={artistFilter}>{artistFilter}</option>
+              )}
               {filterOptions.artists.map((a) => (
                 <option key={a} value={a}>
                   {a}
@@ -968,7 +1083,7 @@ export const LibraryModule: React.FC = () => {
                 onChange={(e) => setShowSpots(e.target.checked)}
                 className="accent-amber-500"
               />
-              Mostrar Spots ({folders.filter((f) => f.role === 'spots').length})
+              Mostrar Spots ({spotsFolderCount})
             </label>
           </div>
 
@@ -1183,7 +1298,14 @@ export const LibraryModule: React.FC = () => {
           ) : (
             <div
               ref={listContainerRef}
-              onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+              onScroll={(e) => {
+                const nextTop = e.currentTarget.scrollTop;
+                if (scrollRafRef.current !== null) return;
+                scrollRafRef.current = window.requestAnimationFrame(() => {
+                  scrollRafRef.current = null;
+                  setScrollTop(nextTop);
+                });
+              }}
               className="relative overflow-y-auto h-[520px] select-none"
             >
               <div style={{ height: `${totalHeight}px`, position: 'relative' }}>

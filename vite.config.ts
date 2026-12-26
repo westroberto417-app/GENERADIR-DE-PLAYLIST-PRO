@@ -56,6 +56,8 @@ export default defineConfig(() => {
           start_url: '/',
           scope: '/',
           display: 'standalone',
+          display_override: ['window-controls-overlay', 'standalone'],
+          prefer_related_applications: false,
           orientation: 'any',
           theme_color: '#090d16',
           background_color: '#090d16',
@@ -167,6 +169,29 @@ export default defineConfig(() => {
     },
     worker: {
       format: 'es' as const,
+    },
+    build: {
+      chunkSizeWarningLimit: 800,
+      rollupOptions: {
+        output: {
+          manualChunks(id: string) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('react-dom') || id.includes('/react/') || id.includes('\\react\\')) {
+              return 'vendor-react';
+            }
+            if (id.includes('dexie')) {
+              return 'vendor-dexie';
+            }
+            if (id.includes('lucide-react')) {
+              return 'vendor-icons';
+            }
+            if (id.includes('music-metadata') || id.includes('strtok3') || id.includes('token-types')) {
+              return 'vendor-audio-meta';
+            }
+            return undefined;
+          },
+        },
+      },
     },
     server: {
       host: '0.0.0.0',

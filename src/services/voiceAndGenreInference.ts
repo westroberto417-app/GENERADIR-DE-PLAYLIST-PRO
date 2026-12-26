@@ -145,79 +145,158 @@ export function getTrackBrightness(track: Pick<TrackRecord, 'brightness' | 'vale
 }
 
 /**
+ * Builds a balanced reference pool of labeled tracks once so batch genre deduction
+ * runs in fast bounded time even on 20,000+ track radio catalogs.
+ */
+export function buildLabeledGenreReferencePool(
+  catalogTracks: TrackRecord[],
+  maxSamples = 1200
+): TrackRecord[] {
+  const labeled = catalogTracks.filter(
+    (t) =>
+      !t.isSpotFolder &&
+      t.genre &&
+      t.genre !== 'Desconocido' &&
+      !t.genreEstimated &&
+      (t.bpm !== null || t.energyScore !== null || typeof t.brightness === 'number')
+  );
+  if (labeled.length <= maxSamples) return labeled;
+
+  const byGenre = new Map<string, TrackRecord[]>();
+  for (const t of labeled) {
+    const arr = byGenre.get(t.genre);
+    if (arr) arr.push(t);
+    else byGenre.set(t.genre, [t]);
+  }
+
+  const genres = Array.from(byGenre.values());
+  const perGenreCap = Math.max(12, Math.floor(maxSamples / genres.length));
+  const sampled: TrackRecord[] = [];
+
+  for (const group of genres) {
+    if (group.length <= perGenreCap) {
+      sampled.push(...group);
+    } else {
+      const step = group.length / perGenreCap;
+      for (let i = 0; i < perGenreCap; i++) {
+        sampled.push(group[Math.floor(i * step)]);
+      }
+    }
+  }
+  return sampled;
+}
+
+/**
  * Deduce genre by acoustic & metadata similarity (k-NN over BPM, energy, brightness, danceability, year)
  * when a track lacks a known genre tag.
  */
 export function deduceGenreBySimilarity(
   target: TrackRecord,
-  catalogTracks: TrackRecord[]
+  catalogTracks: TrackRecord[],
+  preFiltered = false
 ): { genre: string; confidence: number } | null {
-  const labeled = catalogTracks.filter(
-    (t) =>
-      t.id !== target.id &&
-      !t.isSpotFolder &&
-      t.genre &&
-      t.genre !== 'Desconocido' &&
-      !t.genreEstimated
-  );
+  const labeled = preFiltered
+    ? catalogTracks
+    : catalogTracks.filter(
+        (t) =>
+          t.id !== target.id &&
+          !t.isSpotFolder &&
+          t.genre &&
+          t.genre !== 'Desconocido' &&
+          !t.genreEstimated
+      );
   if (labeled.length === 0) return null;
+
+  const hasBpm = target.bpm !== null && typeof target.bpm === 'number';
+  const hasEnergy = target.energyScore !== null && typeof target.energyScore === 'number';
+  const hasBrightness = typeof target.brightness === 'number';
+  const hasDance = target.danceability !== null && typeof target.danceability === 'number';
+  const hasYear = target.year !== null && typeof target.year === 'number';
+
+  const maxPossibleWeight =
+    (hasBpm ? 0.4 : 0) +
+    (hasEnergy ? 0.25 : 0) +
+    (hasBrightness ? 0.2 : 0) +
+    (hasDance ? 0.1 : 0) +
+    (hasYear ? 0.05 : 0);
+  if (maxPossibleWeight < 0.35) return null;
 
   const targetEnergy = target.energyScore ?? 50;
   const targetBrightness = getTrackBrightness(target);
 
-  const scored: Array<{ genre: string; sim: number }> = [];
-  for (const ref of labeled) {
+  // Maintain top-K (K = 7) sorted descending without allocating/sorting the entire catalog
+  const K = 7;
+  const topGenres: string[] = [];
+  const topSims: number[] = [];
+
+  for (let i = 0; i < labeled.length; i++) {
+    const ref = labeled[i];
+    if (ref.id === target.id) continue;
+
     let weightedSim = 0;
     let totalWeight = 0;
 
-    if (target.bpm !== null && ref.bpm !== null) {
-      const bpmDist = Math.min(1, Math.abs(target.bpm - ref.bpm) / 48);
+    if (hasBpm && ref.bpm !== null) {
+      const diff = Math.abs((target.bpm as number) - ref.bpm);
+      const bpmDist = diff >= 48 ? 1 : diff / 48;
       weightedSim += (1 - bpmDist) * 0.4;
       totalWeight += 0.4;
     }
 
-    if (target.energyScore !== null && ref.energyScore !== null) {
-      const eDist = Math.min(1, Math.abs(targetEnergy - ref.energyScore) / 60);
+    if (hasEnergy && ref.energyScore !== null) {
+      const diff = Math.abs(targetEnergy - ref.energyScore);
+      const eDist = diff >= 60 ? 1 : diff / 60;
       weightedSim += (1 - eDist) * 0.25;
       totalWeight += 0.25;
     }
 
-    if (
-      typeof target.brightness === 'number' &&
-      typeof ref.brightness === 'number'
-    ) {
-      const bDist = Math.min(1, Math.abs(targetBrightness - ref.brightness) / 60);
+    if (hasBrightness && typeof ref.brightness === 'number') {
+      const diff = Math.abs(targetBrightness - ref.brightness);
+      const bDist = diff >= 60 ? 1 : diff / 60;
       weightedSim += (1 - bDist) * 0.2;
       totalWeight += 0.2;
     }
 
-    if (target.danceability !== null && ref.danceability !== null) {
-      const dDist = Math.min(1, Math.abs(target.danceability - ref.danceability) / 60);
+    if (hasDance && ref.danceability !== null) {
+      const diff = Math.abs((target.danceability as number) - ref.danceability);
+      const dDist = diff >= 60 ? 1 : diff / 60;
       weightedSim += (1 - dDist) * 0.1;
       totalWeight += 0.1;
     }
 
-    if (target.year !== null && ref.year !== null) {
-      const yDist = Math.min(1, Math.abs(target.year - ref.year) / 25);
+    if (hasYear && ref.year !== null) {
+      const diff = Math.abs((target.year as number) - ref.year);
+      const yDist = diff >= 25 ? 1 : diff / 25;
       weightedSim += (1 - yDist) * 0.05;
       totalWeight += 0.05;
     }
 
-    if (totalWeight >= 0.35) {
-      scored.push({ genre: ref.genre, sim: weightedSim / totalWeight });
+    if (totalWeight < 0.35) continue;
+    const sim = weightedSim / totalWeight;
+    if (sim < 0.5) continue;
+
+    if (topSims.length === K && sim <= topSims[K - 1]) continue;
+
+    let pos = topSims.length;
+    while (pos > 0 && sim > topSims[pos - 1]) {
+      pos--;
+    }
+    topSims.splice(pos, 0, sim);
+    topGenres.splice(pos, 0, ref.genre);
+    if (topSims.length > K) {
+      topSims.pop();
+      topGenres.pop();
     }
   }
 
-  if (scored.length === 0) return null;
-  scored.sort((a, b) => b.sim - a.sim);
+  if (topSims.length === 0) return null;
 
-  const topK = scored.slice(0, Math.min(7, scored.length));
   const voteMap = new Map<string, number>();
   let sumWeight = 0;
-  for (const item of topK) {
-    if (item.sim < 0.5) continue;
-    const w = item.sim * item.sim;
-    voteMap.set(item.genre, (voteMap.get(item.genre) || 0) + w);
+  for (let i = 0; i < topSims.length; i++) {
+    const w = topSims[i] * topSims[i];
+    const g = topGenres[i];
+    voteMap.set(g, (voteMap.get(g) || 0) + w);
     sumWeight += w;
   }
 
@@ -232,7 +311,7 @@ export function deduceGenreBySimilarity(
     }
   }
 
-  const confidence = Math.round((bestVote / sumWeight) * topK[0].sim * 100);
+  const confidence = Math.round((bestVote / sumWeight) * topSims[0] * 100);
   if (!bestGenre || confidence < 45) return null;
   return { genre: bestGenre, confidence };
 }

@@ -355,16 +355,23 @@ async function handleNativeDiskApi(req, res, pathname, reqUrl) {
         sendJson(res, 403, { ok: false, error: 'Extensión no permitida.' });
         return;
       }
-      const st = fs.statSync(resolvedTarget);
-      const buf = fs.readFileSync(resolvedTarget);
+      const st = await fs.promises.stat(resolvedTarget);
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
-        'Content-Length': buf.length,
+        'Content-Length': st.size,
         'X-File-Size': String(st.size),
         'X-File-Mtime': String(Math.round(st.mtimeMs)),
         'Cache-Control': 'no-store',
       });
-      res.end(buf);
+      const stream = fs.createReadStream(resolvedTarget);
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          sendJson(res, 500, { ok: false, error: 'Error leyendo archivo de audio.' });
+        } else {
+          res.destroy();
+        }
+      });
+      stream.pipe(res);
     } catch (err) {
       sendJson(res, 500, {
         ok: false,
@@ -420,6 +427,10 @@ async function handleNativeDiskApi(req, res, pathname, reqUrl) {
   sendJson(res, 404, { ok: false, error: 'Endpoint no encontrado' });
 }
 
+const staticAssetCache = new Map();
+const STATIC_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+const STATIC_CACHE_MAX_ENTRIES = 64;
+
 function startLocalDistServer() {
   return new Promise((resolve, reject) => {
     const server = http.createServer(async (req, res) => {
@@ -444,11 +455,24 @@ function startLocalDistServer() {
 
         const ext = path.extname(filePath).toLowerCase();
         const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-        const buffer = fs.readFileSync(filePath);
+        const isHtml = ext === '.html';
+
+        let buffer = !isHtml ? staticAssetCache.get(filePath) : undefined;
+        if (!buffer) {
+          buffer = await fs.promises.readFile(filePath);
+          if (!isHtml && buffer.length <= STATIC_CACHE_MAX_BYTES) {
+            if (staticAssetCache.size >= STATIC_CACHE_MAX_ENTRIES) {
+              const firstKey = staticAssetCache.keys().next().value;
+              if (firstKey) staticAssetCache.delete(firstKey);
+            }
+            staticAssetCache.set(filePath, buffer);
+          }
+        }
+
         res.writeHead(200, {
           'Content-Type': contentType,
           'Content-Length': buffer.length,
-          'Cache-Control': ext === '.html' ? 'no-cache, no-store, must-revalidate' : 'public, max-age=31536000',
+          'Cache-Control': isHtml ? 'no-cache, no-store, must-revalidate' : 'public, max-age=31536000, immutable',
         });
         res.end(buffer);
       } catch (err) {
@@ -496,7 +520,7 @@ function createWindow(port) {
     height: 860,
     minWidth: 1024,
     minHeight: 680,
-    show: true,
+    show: false,
     title: 'SMART PLAYLIST AI STUDIO',
     backgroundColor: '#090d16',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
@@ -505,11 +529,23 @@ function createWindow(port) {
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false,
+      spellcheck: false,
     },
   });
 
   Menu.setApplicationMenu(null);
 
+  let windowShown = false;
+  const revealWindow = () => {
+    if (windowShown || !mainWindow || mainWindow.isDestroyed()) return;
+    windowShown = true;
+    mainWindow.show();
+    mainWindow.focus();
+  };
+  mainWindow.once('ready-to-show', revealWindow);
+  const showFallbackTimer = setTimeout(revealWindow, 2200);
+
+  const localOriginPrefix = `http://127.0.0.1:${port}`;
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http://127.0.0.1') || url.startsWith('http://localhost')) {
       return { action: 'allow' };
@@ -518,21 +554,31 @@ function createWindow(port) {
     return { action: 'deny' };
   });
 
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!url.startsWith(localOriginPrefix) && !url.startsWith(`http://localhost:${port}`)) {
+      event.preventDefault();
+      if (/^https?:\/\//i.test(url)) {
+        shell.openExternal(url);
+      }
+    }
+  });
+
   let loadRetries = 0;
   mainWindow.webContents.on('did-fail-load', () => {
     if (mainWindow && !mainWindow.isDestroyed() && loadRetries < 5) {
       loadRetries++;
       setTimeout(() => {
         if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+          mainWindow.loadURL(`${localOriginPrefix}/`);
         }
       }, 400);
     }
   });
 
-  mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+  mainWindow.loadURL(`${localOriginPrefix}/`);
 
   mainWindow.on('closed', () => {
+    clearTimeout(showFallbackTimer);
     mainWindow = null;
   });
 }

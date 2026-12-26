@@ -116,7 +116,7 @@ export const PWAInstallButton: React.FC = () => {
 
             <ol className="space-y-2 text-slate-300 list-decimal list-inside">
               <li>
-                Asegúrate de tener abierta la app en su <strong>propia pestaña</strong> (no embebida ni en incógnito).
+                Abre la aplicación en su <strong>propia pestaña</strong> (fuera de vistas embebidas y sin modo incógnito).
               </li>
               <li>
                 En <strong>Edge</strong>: Menú <strong>(⋯) → Aplicaciones → Instalar este sitio como una aplicación</strong>.
@@ -125,6 +125,9 @@ export const PWAInstallButton: React.FC = () => {
                 En <strong>Chrome</strong>: icono de instalar en la barra de direcciones o Menú <strong>(⋮) → Guardar y compartir → Instalar página como aplicación</strong>.
               </li>
             </ol>
+            <p className="text-[11px] text-emerald-300/90">
+              Una vez instalada, podrás abrirla directamente desde el escritorio o menú Inicio de forma independiente, sin abrir Google AI Studio y con soporte offline. También puedes generar el instalador nativo <span className="font-mono">.EXE</span> desde <strong>Configuración</strong>.
+            </p>
 
             <button
               type="button"

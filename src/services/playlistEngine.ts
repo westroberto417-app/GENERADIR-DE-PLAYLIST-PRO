@@ -206,19 +206,229 @@ function getSegmentTargetEnergy(progress: number, segments: [number, number, num
   return segments[3];
 }
 
+const IGNORED_ARTIST_VALUES = new Set([
+  '',
+  'desconocido',
+  'unknown',
+  'unknown artist',
+  'varios',
+  'varios artistas',
+  'various',
+  'various artists',
+  'va',
+  'sin artista',
+  '-',
+]);
+
+const ARTIST_STOP_WORDS = new Set(['the', 'los', 'las', 'el', 'la', 'dj', 'mc']);
+
+export function extractArtistKeys(artist: string): string[] {
+  const norm = normalizeText(artist);
+  if (!norm || IGNORED_ARTIST_VALUES.has(norm)) return [];
+
+  const parts = norm
+    .split(/\s+(?:feat\.?|ft\.?|featuring|with|con|vs\.?|x|y|e)\s+|\s*[,;]\s*|\s+[&/+]\s+/i)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 2 && !ARTIST_STOP_WORDS.has(p) && !IGNORED_ARTIST_VALUES.has(p));
+
+  const keys = new Set<string>(parts);
+  if (keys.size === 0) {
+    keys.add(norm);
+  }
+  return Array.from(keys);
+}
+
+const GENERIC_EMPTY_ALBUMS = new Set([
+  '',
+  'sin album',
+  'desconocido',
+  'unknown',
+  'unknown album',
+  'none',
+  'null',
+  'n/a',
+  'na',
+  'single',
+  'sencillo',
+  'varios',
+  'varios artistas',
+  'various',
+  'various artists',
+  'variado',
+  'compilado',
+  'compilacion',
+  'recopilacion',
+  'sin titulo',
+  'untitled',
+  'music',
+  'musica',
+  'mp3',
+  'audio',
+  'hits',
+  'exitos',
+  'track',
+  'tracks',
+  '-',
+  '.',
+]);
+
+const MULTI_ARTIST_GENERIC_ALBUM_TITLES = new Set([
+  'greatest hits',
+  'exitos',
+  'grandes exitos',
+  'mis exitos',
+  'lo mejor',
+  'best of',
+  'the best of',
+  'antologia',
+  'coleccion',
+  'en vivo',
+  'live',
+  'unplugged',
+  'acustico',
+  'gold',
+  'platinum',
+  'essentials',
+  'historia',
+  'remixes',
+  'top hits',
+  'super exitos',
+  'ballads',
+  'baladas',
+  'romanticas',
+  'classics',
+  'clasicos',
+]);
+
+const GENERIC_BUCKET_FOLDERS = new Set([
+  '',
+  'music',
+  'musica',
+  'mp3',
+  'audio',
+  'tracks',
+  'songs',
+  'canciones',
+  'varios',
+  'variado',
+  'general',
+  'all',
+  'todos',
+  'todo',
+  'hits',
+  'exitos',
+  'mix',
+  'downloads',
+  'descargas',
+  'nueva carpeta',
+  'new folder',
+]);
+
+function cleanAlbumTitle(rawAlbum: string): string {
+  const norm = normalizeText(rawAlbum);
+  if (!norm || GENERIC_EMPTY_ALBUMS.has(norm)) return '';
+  const stripped = norm
+    .replace(
+      /\s*[\(\[]?\b(?:cd|disc|disco|vol\.?|volume|volumen|parte|part)\s*(?:\d+|[ivx]{1,4})\b[\)\]]?/gi,
+      ' '
+    )
+    .replace(
+      /\s*[\(\[]\s*(?:deluxe|remastered|remasterizado|special edition|edicion especial|bonus track(?:s)?|expanded|anniversary)[^\)\]]*[\)\]]/gi,
+      ' '
+    )
+    .replace(/^[\s\-–—:]+|[\s\-–—:]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const base = stripped.length >= 2 ? stripped : norm;
+  return GENERIC_EMPTY_ALBUMS.has(base) ? '' : base;
+}
+
+function buildAlbumKeyResolver(pool: TrackRecord[]): (track: TrackRecord) => string {
+  const albumArtistsMap = new Map<string, Set<string>>();
+  for (const t of pool) {
+    const clean = cleanAlbumTitle(t.album);
+    if (!clean) continue;
+    const primaryArtist = extractArtistKeys(t.artist)[0] || normalizeText(t.artist) || '_';
+    let set = albumArtistsMap.get(clean);
+    if (!set) {
+      set = new Set<string>();
+      albumArtistsMap.set(clean, set);
+    }
+    set.add(primaryArtist);
+  }
+
+  // Protect against bulk-ripped/website tags stamped across >35% of the whole library
+  const bulkTaggedAlbums = new Set<string>();
+  if (pool.length >= 25) {
+    for (const [clean, artistSet] of albumArtistsMap.entries()) {
+      if (artistSet.size >= 15 && artistSet.size / pool.length > 0.35) {
+        bulkTaggedAlbums.add(clean);
+      }
+    }
+  }
+
+  return (track: TrackRecord): string => {
+    const clean = cleanAlbumTitle(track.album);
+    if (!clean) return '';
+    const primaryArtist = extractArtistKeys(track.artist)[0] || '';
+    if (MULTI_ARTIST_GENERIC_ALBUM_TITLES.has(clean) || bulkTaggedAlbums.has(clean)) {
+      return primaryArtist ? `artistAlbum:${primaryArtist}::${clean}` : `album:${clean}`;
+    }
+    return `album:${clean}`;
+  };
+}
+
+function getSubfolderProductionKey(track: TrackRecord): string {
+  const parts = (track.relativePath || '').split('/').filter(Boolean);
+  if (parts.length < 2) return '';
+  const parentNorm = normalizeText(parts[parts.length - 2]);
+  if (
+    !parentNorm ||
+    GENERIC_BUCKET_FOLDERS.has(parentNorm) ||
+    parentNorm === normalizeText(track.genre) ||
+    parentNorm === normalizeText(track.decade) ||
+    (track.year && parentNorm === String(track.year))
+  ) {
+    return '';
+  }
+  return `sub:${track.folderId}::${normalizeText(parts.slice(0, -1).join('/'))}`;
+}
+
 interface ScoringContext {
   cfg: PlaylistGeneratorConfig;
   targetEnergy: number;
   prevTrack: TrackRecord | null;
   nextTrack: TrackRecord | null;
   genreCounts: Map<string, number>;
+  artistCounts: Map<string, number>;
+  artistLastIdx: Map<string, number>;
+  productionCounts: Map<string, number>;
+  productionLastIdx: Map<string, number>;
+  subfolderCounts: Map<string, number>;
+  recentArtistUsedAt: Map<string, number>;
+  nowMs: number;
   selectedCount: number;
   effectiveGenreWeights: Record<string, number>;
   artistVoices?: Record<string, VoiceType | null>;
+  getAlbumKey: (track: TrackRecord) => string;
 }
 
 function scoreCandidateTrack(cand: TrackRecord, ctx: ScoringContext): number {
-  const { cfg, targetEnergy, prevTrack, nextTrack, genreCounts, selectedCount } = ctx;
+  const {
+    cfg,
+    targetEnergy,
+    prevTrack,
+    nextTrack,
+    genreCounts,
+    artistCounts,
+    artistLastIdx,
+    productionCounts,
+    productionLastIdx,
+    subfolderCounts,
+    recentArtistUsedAt,
+    nowMs,
+    selectedCount,
+  } = ctx;
   const voiceCfg = { ...DEFAULT_VOICE_WEIGHTS, ...(cfg.voiceWeights || {}) };
   const intel = { ...DEFAULT_INTELLIGENCE_CONFIG, ...(cfg.intelligence || {}) };
 
@@ -249,6 +459,68 @@ function scoreCandidateTrack(cand: TrackRecord, ctx: ScoringContext): number {
     const nextVoice = resolveTrackVoice(nextTrack, ctx.artistVoices);
     if (nextVoice) {
       score += candVoice !== nextVoice ? 12 : -10;
+    }
+  }
+
+  // 3b. Inter-Artist & Inter-Production Diversity (prevents clustering tracks from same singer or same album/disc)
+  const candArtistKeys = extractArtistKeys(cand.artist);
+  let maxPriorArtistCount = 0;
+  let minArtistDist = Infinity;
+  let mostRecentExternalUse = 0;
+  for (const ak of candArtistKeys) {
+    const c = artistCounts.get(ak) || 0;
+    if (c > maxPriorArtistCount) maxPriorArtistCount = c;
+    const lastIdx = artistLastIdx.get(ak);
+    if (lastIdx !== undefined) {
+      minArtistDist = Math.min(minArtistDist, selectedCount - lastIdx);
+    }
+    const extTs = recentArtistUsedAt.get(ak) || 0;
+    if (extTs > mostRecentExternalUse) mostRecentExternalUse = extTs;
+  }
+
+  if (maxPriorArtistCount > 0) {
+    score -= maxPriorArtistCount * 160;
+    if (minArtistDist <= 6) {
+      score -= (7 - minArtistDist) * 20;
+    }
+  } else if (candArtistKeys.length > 0) {
+    score += voiceCfg.alternateVoices ? 24 : 16;
+  }
+
+  // Soft cooldown across consecutive hourly playlists (prefer singers not aired in the last 3 hours)
+  if (mostRecentExternalUse > 0) {
+    const ageHours = Math.max(0, (nowMs - mostRecentExternalUse) / 3600000);
+    if (ageHours < 3) {
+      score -= (1 - ageHours / 3) * 24;
+    }
+  }
+
+  const candAlbumKey = ctx.getAlbumKey(cand);
+  if (candAlbumKey) {
+    const priorAlbumUses = productionCounts.get(candAlbumKey) || 0;
+    if (priorAlbumUses > 0) {
+      score -= priorAlbumUses * 145;
+      const lastAlbumIdx = productionLastIdx.get(candAlbumKey);
+      if (lastAlbumIdx !== undefined) {
+        const dist = selectedCount - lastAlbumIdx;
+        if (dist <= 6) score -= (7 - dist) * 18;
+      }
+    } else {
+      score += voiceCfg.alternateVoices ? 28 : 18;
+    }
+  }
+
+  const candSubKey = getSubfolderProductionKey(cand);
+  if (candSubKey) {
+    const subUses = subfolderCounts.get(candSubKey) || 0;
+    if (subUses > 0) {
+      score -= Math.min(4, subUses) * 26;
+    }
+    if (prevTrack && getSubfolderProductionKey(prevTrack) === candSubKey) {
+      score -= 36;
+    }
+    if (nextTrack && getSubfolderProductionKey(nextTrack) === candSubKey) {
+      score -= 24;
     }
   }
 
@@ -427,11 +699,26 @@ export async function generateSmartPlaylist(
   }
   candidates = accessibleCandidates;
 
-  // Anti-repetition history check
+  const nowMs = Date.now();
+  // Soft artist recency across recent hourly runs (last 4 hours)
+  const recentArtistUsedAt = new Map<string, number>();
+  const artistCooldownCutoff = nowMs - 4 * 3600 * 1000;
+  const recentArtistUsage = await db.usageHistory
+    .where('usedAt')
+    .above(artistCooldownCutoff)
+    .toArray();
+  for (const u of recentArtistUsage) {
+    for (const ak of extractArtistKeys(u.artistNormalized || '')) {
+      const prev = recentArtistUsedAt.get(ak) ?? 0;
+      if (u.usedAt > prev) recentArtistUsedAt.set(ak, u.usedAt);
+    }
+  }
+
+  // Anti-repetition history check (track-level)
   const lastUsedAtMap = new Map<string, number>();
   let cooldownFallbackCandidates: TrackRecord[] = [];
   if (cfg.respectAntiRepeat && cfg.antiRepeatHours > 0) {
-    const cutoff = Date.now() - cfg.antiRepeatHours * 3600 * 1000;
+    const cutoff = nowMs - cfg.antiRepeatHours * 3600 * 1000;
     const recentUsage = await db.usageHistory.where('usedAt').above(cutoff).toArray();
     for (const u of recentUsage) {
       const prev = lastUsedAtMap.get(u.trackId) ?? 0;
@@ -501,17 +788,25 @@ export async function generateSmartPlaylist(
 
   const freshShuffled = shuffleArray(candidates);
   const combinedPool = [...freshShuffled, ...cooldownFallbackCandidates];
+  const getAlbumKey = buildAlbumKeyResolver(combinedPool);
+
   const selectedMusic: TrackRecord[] = [];
   const usedIds = new Set<string>();
   const usedSongSignatures = new Set<string>();
-  const usedArtists = new Set<string>();
+  const artistCounts = new Map<string, number>();
+  const artistLastIdx = new Map<string, number>();
+  const productionCounts = new Map<string, number>();
+  const productionLastIdx = new Map<string, number>();
+  const subfolderCounts = new Map<string, number>();
   const genreCounts = new Map<string, number>();
 
   const targetSec = cfg.targetDurationMin * 60;
   const targetBytes = Math.max(10, cfg.targetSizeMb || 250) * 1024 * 1024;
   const enforceNoRepeatTracks = cfg.noRepeatTracks !== false;
-  const enforceNoRepeatArtists = Boolean(cfg.noRepeatArtists);
-  const albumSeparation = Math.max(0, cfg.albumSeparation ?? 1);
+  const enforceNoRepeatArtists = cfg.noRepeatArtists !== false;
+  const enforceNoRepeatAlbums = cfg.noRepeatAlbums !== false;
+  const artistSeparation = Math.max(0, cfg.artistSeparation ?? 4);
+  const albumSeparation = Math.max(0, cfg.albumSeparation ?? 4);
 
   let currentMusicSec = 0;
   let currentMusicBytes = 0;
@@ -551,22 +846,28 @@ export async function generateSmartPlaylist(
   };
 
   const canUseArtist = (artist: string): boolean => {
-    const norm = normalizeText(artist);
-    if (!norm || norm === 'desconocido') return true;
+    const keys = extractArtistKeys(artist);
+    if (keys.length === 0) return true;
     if (enforceNoRepeatArtists) {
-      return !usedArtists.has(norm);
+      return !keys.some((k) => (artistCounts.get(k) || 0) > 0);
     }
-    if (cfg.artistSeparation <= 0) return true;
-    const recentSlice = selectedMusic.slice(-cfg.artistSeparation);
-    return !recentSlice.some((prev) => normalizeText(prev.artist) === norm);
+    if (artistSeparation <= 0) return true;
+    const curIdx = selectedMusic.length;
+    return !keys.some((k) => {
+      const lastIdx = artistLastIdx.get(k);
+      return lastIdx !== undefined && curIdx - lastIdx <= artistSeparation;
+    });
   };
 
-  const canUseAlbum = (album: string): boolean => {
+  const canUseProduction = (track: TrackRecord): boolean => {
+    const albumKey = getAlbumKey(track);
+    if (!albumKey) return true;
+    if (enforceNoRepeatAlbums) {
+      return (productionCounts.get(albumKey) || 0) === 0;
+    }
     if (albumSeparation <= 0) return true;
-    const norm = normalizeText(album);
-    if (!norm || norm === 'sin album' || norm === 'desconocido') return true;
-    const recentSlice = selectedMusic.slice(-albumSeparation);
-    return !recentSlice.some((prev) => normalizeText(prev.album) === norm);
+    const lastIdx = productionLastIdx.get(albumKey);
+    return lastIdx === undefined || selectedMusic.length - lastIdx > albumSeparation;
   };
 
   let reusedPoolWarned = false;
@@ -589,30 +890,36 @@ export async function generateSmartPlaylist(
     }
 
     let activePool = usedCooldownPool ? combinedPool : freshShuffled;
+    // Tier 1: Strict unused track + artist rule + production/album rule
     let available = activePool.filter(
-      (t) => canUseTrack(t, false) && canUseArtist(t.artist) && canUseAlbum(t.album)
+      (t) => canUseTrack(t, false) && canUseArtist(t.artist) && canUseProduction(t)
     );
 
-    // If strict album separation left nothing in active pool, try relaxing album separation first
-    if (available.length === 0 && albumSeparation > 0) {
+    // If strict albumSeparation (when noRepeatAlbums === false) left nothing, relax albumSeparation while preserving artist rule
+    if (available.length === 0 && !enforceNoRepeatAlbums && albumSeparation > 0) {
       available = activePool.filter((t) => canUseTrack(t, false) && canUseArtist(t.artist));
     }
 
+    // Try cooldown fallback pool BEFORE relaxing strict artist/production uniqueness
     if (available.length === 0 && !usedCooldownPool && cooldownFallbackCandidates.length > 0) {
       usedCooldownPool = true;
       activePool = cooldownFallbackCandidates;
       available = activePool.filter(
-        (t) => canUseTrack(t, false) && canUseArtist(t.artist) && canUseAlbum(t.album)
+        (t) => canUseTrack(t, false) && canUseArtist(t.artist) && canUseProduction(t)
       );
-      if (available.length === 0 && albumSeparation > 0) {
+      if (available.length === 0 && !enforceNoRepeatAlbums && albumSeparation > 0) {
         available = activePool.filter((t) => canUseTrack(t, false) && canUseArtist(t.artist));
       }
     }
 
     if (available.length === 0 && !enforceNoRepeatTracks) {
-      available = shuffleArray(combinedPool).filter(
-        (t) => canUseTrack(t, true) && canUseArtist(t.artist)
+      const shuffledReuse = shuffleArray(combinedPool);
+      available = shuffledReuse.filter(
+        (t) => canUseTrack(t, true) && canUseArtist(t.artist) && canUseProduction(t)
       );
+      if (available.length === 0 && !enforceNoRepeatAlbums) {
+        available = shuffledReuse.filter((t) => canUseTrack(t, true) && canUseArtist(t.artist));
+      }
       if (available.length > 0 && !reusedPoolWarned) {
         warnings.push(
           'Se reutilizaron temas del pool disponible para completar la meta (opción "No repetir temas" desactivada).'
@@ -622,29 +929,39 @@ export async function generateSmartPlaylist(
     }
 
     if (available.length === 0) {
-      if (!enforceNoRepeatArtists) {
-        const remainingUnused = combinedPool.filter((t) => canUseTrack(t, false));
-        const remainingReusable =
-          remainingUnused.length > 0 || enforceNoRepeatTracks
-            ? remainingUnused
-            : shuffleArray(combinedPool).filter((t) => canUseTrack(t, true));
-        if (remainingReusable.length > 0) {
-          if (!relaxedSeparationWarned && cfg.artistSeparation > 0) {
-            warnings.push(
-              `Separación de artista (${cfg.artistSeparation} pistas) relajada en el tramo final por tamaño del pool disponible.`
-            );
-            relaxedSeparationWarned = true;
-          }
-          available = remainingReusable;
-        } else {
-          break;
-        }
-      } else {
-        if (combinedPool.some((t) => canUseTrack(t, !enforceNoRepeatTracks))) {
-          warnings.push(
-            'Se detuvo la mezcla al alcanzar todos los cantantes únicos disponibles (regla "No repetir cantantes" activa).'
+      if (enforceNoRepeatArtists || enforceNoRepeatAlbums) {
+        const hasUnusedTrack = combinedPool.some((t) => canUseTrack(t, !enforceNoRepeatTracks));
+        if (hasUnusedTrack) {
+          const hasValidArtist = combinedPool.some(
+            (t) => canUseTrack(t, !enforceNoRepeatTracks) && canUseArtist(t.artist)
           );
+          if (!hasValidArtist && enforceNoRepeatArtists) {
+            warnings.push(
+              'Se detuvo la mezcla al alcanzar todos los cantantes únicos disponibles (regla "No repetir cantantes" activa).'
+            );
+          } else if (enforceNoRepeatAlbums) {
+            warnings.push(
+              `Se detuvo la mezcla al alcanzar todas las producciones/álbumes únicos disponibles (${productionCounts.size}) para evitar dos canciones del mismo disco.`
+            );
+          }
         }
+        break;
+      }
+
+      const remainingUnused = combinedPool.filter((t) => canUseTrack(t, false));
+      const remainingReusable =
+        remainingUnused.length > 0 || enforceNoRepeatTracks
+          ? remainingUnused
+          : shuffleArray(combinedPool).filter((t) => canUseTrack(t, true));
+      if (remainingReusable.length > 0) {
+        if (!relaxedSeparationWarned && (artistSeparation > 0 || albumSeparation > 0)) {
+          warnings.push(
+            `Separación de artista/álbum relajada en el tramo final por tamaño del pool disponible.`
+          );
+          relaxedSeparationWarned = true;
+        }
+        available = remainingReusable;
+      } else {
         break;
       }
     }
@@ -658,9 +975,17 @@ export async function generateSmartPlaylist(
       prevTrack,
       nextTrack: null,
       genreCounts,
+      artistCounts,
+      artistLastIdx,
+      productionCounts,
+      productionLastIdx,
+      subfolderCounts,
+      recentArtistUsedAt,
+      nowMs,
       selectedCount: selectedMusic.length,
       effectiveGenreWeights,
       artistVoices,
+      getAlbumKey,
     };
 
     let chosen = available[0];
@@ -676,6 +1001,7 @@ export async function generateSmartPlaylist(
     if (lastUsedAtMap.has(chosen.id)) {
       cooldownUsedCount++;
     }
+    const chosenIdx = selectedMusic.length;
     usedIds.add(chosen.id);
     if (enforceNoRepeatTracks) {
       usedSongSignatures.add(getSongSignature(chosen));
@@ -683,9 +1009,18 @@ export async function generateSmartPlaylist(
         usedSongSignatures.add(`dup:${chosen.duplicateKey}`);
       }
     }
-    const chosenArtistNorm = normalizeText(chosen.artist);
-    if (chosenArtistNorm && chosenArtistNorm !== 'desconocido') {
-      usedArtists.add(chosenArtistNorm);
+    for (const ak of extractArtistKeys(chosen.artist)) {
+      artistCounts.set(ak, (artistCounts.get(ak) || 0) + 1);
+      artistLastIdx.set(ak, chosenIdx);
+    }
+    const chosenAlbumKey = getAlbumKey(chosen);
+    if (chosenAlbumKey) {
+      productionCounts.set(chosenAlbumKey, (productionCounts.get(chosenAlbumKey) || 0) + 1);
+      productionLastIdx.set(chosenAlbumKey, chosenIdx);
+    }
+    const chosenSubKey = getSubfolderProductionKey(chosen);
+    if (chosenSubKey) {
+      subfolderCounts.set(chosenSubKey, (subfolderCounts.get(chosenSubKey) || 0) + 1);
     }
     const gNorm = normalizeText(chosen.genre);
     genreCounts.set(gNorm, (genreCounts.get(gNorm) || 0) + 1);
@@ -814,6 +1149,7 @@ export async function findBestAlternativeTrack(
 
   const usedIds = new Set(currentItems.map((it) => it.trackId));
   const trackMap = new Map(allTracks.map((t) => [t.id, t]));
+  const getAlbumKey = buildAlbumKeyResolver(allTracks.filter((t) => !t.isSpotFolder));
 
   let prevTrack: TrackRecord | null = null;
   for (let i = targetIdx - 1; i >= 0; i--) {
@@ -831,11 +1167,36 @@ export async function findBestAlternativeTrack(
   }
 
   const genreCounts = new Map<string, number>();
+  const artistCounts = new Map<string, number>();
+  const artistLastIdx = new Map<string, number>();
+  const productionCounts = new Map<string, number>();
+  const productionLastIdx = new Map<string, number>();
+  const subfolderCounts = new Map<string, number>();
+
+  let musicSeqIdx = 0;
   for (const it of currentItems) {
-    if (!it.isSpot && it.uid !== targetUid) {
+    if (it.isSpot) continue;
+    if (it.uid !== targetUid) {
       const gn = normalizeText(it.genre);
       genreCounts.set(gn, (genreCounts.get(gn) || 0) + 1);
+      for (const ak of extractArtistKeys(it.artist)) {
+        artistCounts.set(ak, (artistCounts.get(ak) || 0) + 1);
+        artistLastIdx.set(ak, musicSeqIdx);
+      }
+      const tr = trackMap.get(it.trackId);
+      if (tr) {
+        const ak = getAlbumKey(tr);
+        if (ak) {
+          productionCounts.set(ak, (productionCounts.get(ak) || 0) + 1);
+          productionLastIdx.set(ak, musicSeqIdx);
+        }
+        const sk = getSubfolderProductionKey(tr);
+        if (sk) {
+          subfolderCounts.set(sk, (subfolderCounts.get(sk) || 0) + 1);
+        }
+      }
     }
+    musicSeqIdx++;
   }
 
   const pool = allTracks.filter(
@@ -848,15 +1209,32 @@ export async function findBestAlternativeTrack(
 
   if (pool.length === 0) return null;
 
-  // Prefer respecting neighbor artists when possible
-  const prevArtist = prevTrack ? normalizeText(prevTrack.artist) : '';
-  const nextArtist = nextTrack ? normalizeText(nextTrack.artist) : '';
-  const withoutNeighborArtist = pool.filter((t) => {
-    const a = normalizeText(t.artist);
-    if (!a || a === 'desconocido') return true;
-    return a !== prevArtist && a !== nextArtist;
-  });
-  const finalPool = withoutNeighborArtist.length > 0 ? withoutNeighborArtist : pool;
+  const prevArtistKeys = new Set(prevTrack ? extractArtistKeys(prevTrack.artist) : []);
+  const nextArtistKeys = new Set(nextTrack ? extractArtistKeys(nextTrack.artist) : []);
+  const prevAlbumKey = prevTrack ? getAlbumKey(prevTrack) : '';
+  const nextAlbumKey = nextTrack ? getAlbumKey(nextTrack) : '';
+
+  const hasUniqueArtist = (t: TrackRecord) => {
+    const keys = extractArtistKeys(t.artist);
+    return keys.length === 0 || !keys.some((k) => (artistCounts.get(k) || 0) > 0);
+  };
+  const hasUniqueAlbum = (t: TrackRecord) => {
+    const ak = getAlbumKey(t);
+    return !ak || (productionCounts.get(ak) || 0) === 0;
+  };
+  const notNeighborConflict = (t: TrackRecord) => {
+    const keys = extractArtistKeys(t.artist);
+    if (keys.some((k) => prevArtistKeys.has(k) || nextArtistKeys.has(k))) return false;
+    const ak = getAlbumKey(t);
+    if (ak && (ak === prevAlbumKey || ak === nextAlbumKey)) return false;
+    return true;
+  };
+
+  // Tiered selection: strongly prefer completely unused singer & unused production in the playlist
+  const tier1 = pool.filter((t) => hasUniqueArtist(t) && hasUniqueAlbum(t));
+  const tier2 = tier1.length > 0 ? tier1 : pool.filter((t) => hasUniqueArtist(t));
+  const tier3 = tier2.length > 0 ? tier2 : pool.filter((t) => notNeighborConflict(t));
+  const finalPool = tier3.length > 0 ? tier3 : pool;
 
   const musicItems = currentItems.filter((it) => !it.isSpot);
   const musicIndex = Math.max(0, musicItems.findIndex((it) => it.uid === targetUid));
@@ -869,9 +1247,17 @@ export async function findBestAlternativeTrack(
     prevTrack,
     nextTrack,
     genreCounts,
+    artistCounts,
+    artistLastIdx,
+    productionCounts,
+    productionLastIdx,
+    subfolderCounts,
+    recentArtistUsedAt: new Map(),
+    nowMs: Date.now(),
     selectedCount: Math.max(1, musicItems.length - 1),
     effectiveGenreWeights,
     artistVoices,
+    getAlbumKey,
   };
 
   let best = finalPool[0];
@@ -886,4 +1272,5 @@ export async function findBestAlternativeTrack(
 
   return trackToItem(best, false);
 }
+
 

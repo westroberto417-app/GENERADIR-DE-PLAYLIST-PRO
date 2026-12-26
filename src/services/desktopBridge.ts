@@ -133,6 +133,7 @@ export const desktopBridge: IDesktopBridge = {
     }));
     const slimUsage = usageHistory.slice(-10000).map((u) => ({
       trackId: u.trackId,
+      artistNormalized: u.artistNormalized,
       usedAt: u.usedAt,
       playlistName: u.playlistName,
     }));
@@ -239,11 +240,12 @@ export const desktopBridge: IDesktopBridge = {
           },
           noRepeatTracks: s.noRepeatTracks !== false,
           noRepeatArtists: s.noRepeatArtists !== false,
+          noRepeatAlbums: s.noRepeatAlbums !== false,
           respectAntiRepeat: s.respectAntiRepeat ?? true,
           fallbackToOldestOnExhaust: s.fallbackToOldestOnExhaust !== false,
           antiRepeatHours: s.antiRepeatHours ?? settings.antiRepeatHours,
           artistSeparation: s.artistSeparation ?? settings.artistSeparation,
-          albumSeparation: s.albumSeparation ?? 1,
+          albumSeparation: s.albumSeparation ?? 4,
           maxTrackDurationSec: s.maxTrackDurationSec ?? null,
           allowedGenres: s.allowedGenres,
           excludedGenres: s.excludedGenres,

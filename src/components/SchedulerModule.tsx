@@ -236,11 +236,12 @@ export const SchedulerModule: React.FC = () => {
     },
     noRepeatTracks: true,
     noRepeatArtists: true,
+    noRepeatAlbums: true,
     respectAntiRepeat: true,
     antiRepeatHours: settings.antiRepeatHours,
     fallbackToOldestOnExhaust: true,
     artistSeparation: settings.artistSeparation,
-    albumSeparation: 1,
+    albumSeparation: 4,
     maxTrackDurationSec: null,
     allowedGenres: [],
     excludedGenres: [],
@@ -339,6 +340,7 @@ export const SchedulerModule: React.FC = () => {
       intelligence: form.intelligence || { ...DEFAULT_INTELLIGENCE_CONFIG },
       noRepeatTracks: form.noRepeatTracks !== false,
       noRepeatArtists: form.noRepeatArtists !== false,
+      noRepeatAlbums: form.noRepeatAlbums !== false,
       respectAntiRepeat: form.respectAntiRepeat ?? true,
       antiRepeatHours:
         typeof form.antiRepeatHours === 'number'
@@ -349,7 +351,7 @@ export const SchedulerModule: React.FC = () => {
         typeof form.artistSeparation === 'number'
           ? form.artistSeparation
           : settings.artistSeparation,
-      albumSeparation: typeof form.albumSeparation === 'number' ? form.albumSeparation : 1,
+      albumSeparation: typeof form.albumSeparation === 'number' ? form.albumSeparation : 4,
       maxTrackDurationSec: form.maxTrackDurationSec ?? null,
       spots: form.spots || {
         enabled: false,
@@ -478,12 +480,13 @@ export const SchedulerModule: React.FC = () => {
           }
         : f.progressiveCurve,
       noRepeatTracks: c.noRepeatTracks !== false,
-      noRepeatArtists: Boolean(c.noRepeatArtists),
+      noRepeatArtists: c.noRepeatArtists !== false,
+      noRepeatAlbums: c.noRepeatAlbums !== false,
       respectAntiRepeat: c.respectAntiRepeat,
       antiRepeatHours: c.antiRepeatHours,
       fallbackToOldestOnExhaust: c.fallbackToOldestOnExhaust ?? f.fallbackToOldestOnExhaust,
       artistSeparation: c.artistSeparation,
-      albumSeparation: c.albumSeparation ?? f.albumSeparation ?? 1,
+      albumSeparation: c.albumSeparation ?? f.albumSeparation ?? 4,
       maxTrackDurationSec: c.maxTrackDurationSec ?? null,
       allowedGenres: [...c.allowedGenres],
       excludedGenres: [...c.excludedGenres],
@@ -576,13 +579,14 @@ export const SchedulerModule: React.FC = () => {
           },
       noRepeatTracks: t.noRepeatTracks !== false,
       noRepeatArtists: t.noRepeatArtists !== false,
+      noRepeatAlbums: t.noRepeatAlbums !== false,
       respectAntiRepeat: t.respectAntiRepeat ?? true,
       antiRepeatHours:
         typeof t.antiRepeatHours === 'number' ? t.antiRepeatHours : settings.antiRepeatHours,
       fallbackToOldestOnExhaust: t.fallbackToOldestOnExhaust !== false,
       artistSeparation:
         typeof t.artistSeparation === 'number' ? t.artistSeparation : settings.artistSeparation,
-      albumSeparation: typeof t.albumSeparation === 'number' ? t.albumSeparation : 1,
+      albumSeparation: typeof t.albumSeparation === 'number' ? t.albumSeparation : 4,
       maxTrackDurationSec: t.maxTrackDurationSec ?? null,
       allowedGenres: [...t.allowedGenres],
       excludedGenres: [...t.excludedGenres],
@@ -647,13 +651,14 @@ export const SchedulerModule: React.FC = () => {
           }
         : f.progressiveCurve,
       noRepeatTracks: generatorConfig.noRepeatTracks !== false,
-      noRepeatArtists: Boolean(generatorConfig.noRepeatArtists),
+      noRepeatArtists: generatorConfig.noRepeatArtists !== false,
+      noRepeatAlbums: generatorConfig.noRepeatAlbums !== false,
       respectAntiRepeat: generatorConfig.respectAntiRepeat,
       antiRepeatHours: generatorConfig.antiRepeatHours,
       fallbackToOldestOnExhaust:
         generatorConfig.fallbackToOldestOnExhaust ?? f.fallbackToOldestOnExhaust,
       artistSeparation: generatorConfig.artistSeparation,
-      albumSeparation: generatorConfig.albumSeparation ?? 1,
+      albumSeparation: generatorConfig.albumSeparation ?? 4,
       maxTrackDurationSec: generatorConfig.maxTrackDurationSec ?? null,
       allowedGenres: [...generatorConfig.allowedGenres],
       excludedGenres: [...generatorConfig.excludedGenres],
@@ -1663,6 +1668,11 @@ export const SchedulerModule: React.FC = () => {
                           Sep. artista: {t.artistSeparation}
                         </span>
                       )
+                    )}
+                    {t.noRepeatAlbums !== false && (
+                      <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-cyan-200">
+                        No repetir producción/álbum
+                      </span>
                     )}
                     {t.allowedGenres.length > 0 && (
                       <span className="rounded border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-violet-200">
@@ -3040,7 +3050,24 @@ export const SchedulerModule: React.FC = () => {
                   <span>
                     <strong className="font-medium">No repetir cantantes / artistas</strong>
                     <span className="block text-[11px] text-slate-400">
-                      Incluye como máximo 1 canción por cantante en toda la playlist generada.
+                      Incluye como máximo 1 canción por cantante en toda la playlist generada (detecta duetos y feat.).
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2 text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.noRepeatAlbums !== false}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, noRepeatAlbums: e.target.checked }))
+                    }
+                    className="accent-cyan-500 mt-0.5"
+                  />
+                  <span>
+                    <strong className="font-medium">No repetir producción / álbum</strong>
+                    <span className="block text-[11px] text-slate-400">
+                      Evita incluir dos canciones del mismo disco o producción en la misma hora, incluso al alternar voces.
                     </span>
                   </span>
                 </label>
@@ -3076,24 +3103,28 @@ export const SchedulerModule: React.FC = () => {
                       <option value={1}>No consecutivos (1)</option>
                       <option value={2}>Mínimo 2 pistas</option>
                       <option value={3}>Mínimo 3 pistas</option>
-                      <option value={5}>Mínimo 5 pistas</option>
+                      <option value={4}>Mínimo 4 pistas</option>
+                      <option value={6}>Mínimo 6 pistas</option>
                     </select>
                   </div>
                   <div>
                     <label className="block text-slate-400 mb-1">
-                      Separación mismo álbum
+                      Separación si repite álbum
                     </label>
                     <select
-                      value={form.albumSeparation ?? 1}
+                      disabled={form.noRepeatAlbums !== false}
+                      value={form.albumSeparation ?? 4}
                       onChange={(e) =>
                         setForm((f) => ({ ...f, albumSeparation: Number(e.target.value) }))
                       }
-                      className="w-full rounded-lg border border-slate-800 bg-[#101726] px-2.5 py-1.5 text-slate-100"
+                      className="w-full rounded-lg border border-slate-800 bg-[#101726] px-2.5 py-1.5 text-slate-100 disabled:opacity-45"
                     >
                       <option value={0}>Sin restricción</option>
                       <option value={1}>No consecutivos (1)</option>
                       <option value={2}>Mínimo 2 pistas</option>
                       <option value={3}>Mínimo 3 pistas</option>
+                      <option value={4}>Mínimo 4 pistas</option>
+                      <option value={6}>Mínimo 6 pistas</option>
                     </select>
                   </div>
                   <div>

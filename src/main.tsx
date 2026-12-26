@@ -140,9 +140,32 @@ if (isElectronRuntime() || import.meta.env.DEV) {
 } else {
   // Production web/PWA build: clean up any legacy v1 runtime cache and register Workbox SW
   void purgeOldRuntimeCaches();
+
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    const hadControllerAtBoot = Boolean(navigator.serviceWorker.controller);
+    let swReloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadControllerAtBoot || swReloading) return;
+      swReloading = true;
+      window.location.reload();
+    });
+  }
+
   registerSW({
     immediate: true,
-    onRegisteredSW() {
+    onRegisteredSW(_swUrl, registration) {
+      if (registration) {
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible' && navigator.onLine) {
+            void registration.update().catch(() => {});
+          }
+        });
+        window.setInterval(() => {
+          if (navigator.onLine) {
+            void registration.update().catch(() => {});
+          }
+        }, 30 * 60 * 1000);
+      }
       window.setTimeout(() => {
         void warmOfflineCache();
       }, 1200);

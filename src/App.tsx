@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useMemo, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -20,20 +20,93 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { AnalyzerModule } from './components/AnalyzerModule';
 import { ConfirmDialog } from './components/ConfirmDialog';
-import { DashboardModule } from './components/DashboardModule';
-import { GeneratorModule } from './components/GeneratorModule';
-import { HistorySettingsModule } from './components/HistorySettingsModule';
-import { LibraryModule } from './components/LibraryModule';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
-import { RadioBossModule } from './components/RadioBossModule';
-import { SchedulerModule } from './components/SchedulerModule';
 import { StudioProvider, useStudio } from './context/StudioContext';
-import { exportFullBackup, importFullBackup, type StudioBackupPayload } from './db/database';
+import {
+  exportFullBackup,
+  importFullBackup,
+  parseBackupJsonText,
+  readTextFileSafely,
+  type StudioBackupPayload,
+} from './db/database';
+import { isElectronRuntime, setElectronOutputFolder } from './services/electronNativeDisk';
 import { supportsFileSystemAccess } from './services/fileAccessService';
 import { downloadTextFile } from './services/radioboss';
 import type { ModuleId } from './types/studio';
+
+const DashboardModule = lazy(() =>
+  import('./components/DashboardModule').then((m) => ({ default: m.DashboardModule }))
+);
+const LibraryModule = lazy(() =>
+  import('./components/LibraryModule').then((m) => ({ default: m.LibraryModule }))
+);
+const AnalyzerModule = lazy(() =>
+  import('./components/AnalyzerModule').then((m) => ({ default: m.AnalyzerModule }))
+);
+const GeneratorModule = lazy(() =>
+  import('./components/GeneratorModule').then((m) => ({ default: m.GeneratorModule }))
+);
+const SchedulerModule = lazy(() =>
+  import('./components/SchedulerModule').then((m) => ({ default: m.SchedulerModule }))
+);
+const RadioBossModule = lazy(() =>
+  import('./components/RadioBossModule').then((m) => ({ default: m.RadioBossModule }))
+);
+const HistorySettingsModule = lazy(() =>
+  import('./components/HistorySettingsModule').then((m) => ({ default: m.HistorySettingsModule }))
+);
+
+class ModuleErrorBoundary extends React.Component<
+  { moduleKey: string; children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { moduleKey: string; children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return {
+      hasError: true,
+      message: error?.message || 'Error inesperado cargando este módulo.',
+    };
+  }
+
+  override componentDidUpdate(prevProps: { moduleKey: string }) {
+    if (prevProps.moduleKey !== this.props.moduleKey && this.state.hasError) {
+      this.setState({ hasError: false, message: '' });
+    }
+  }
+
+  override render() {
+    if (this.state.hasError) {
+      return (
+        <div className="my-12 max-w-md mx-auto rounded-xl border border-rose-500/40 bg-[#101726] p-6 text-center space-y-3">
+          <h2 className="text-sm font-semibold text-rose-300">
+            No se pudo cargar este módulo
+          </h2>
+          <p className="text-xs text-slate-300">{this.state.message}</p>
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false, message: '' })}
+            className="rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 cursor-pointer"
+          >
+            Reintentar
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const ModuleLoadingFallback: React.FC = () => (
+  <div className="py-16 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
+    <Sparkles className="w-4 h-4 text-cyan-400 animate-spin" />
+    Cargando módulo...
+  </div>
+);
 
 interface NavItem {
   id: ModuleId;
@@ -82,8 +155,14 @@ const StudioShell: React.FC = () => {
   const topImportRef = React.useRef<HTMLInputElement>(null);
   const topDbRestoreRef = React.useRef<HTMLInputElement>(null);
 
-  const activeNav = NAV_ITEMS.find((n) => n.id === activeModule) || NAV_ITEMS[0];
-  const activeSchedulesCount = schedules.filter((s) => s.enabled).length;
+  const activeNav = useMemo(
+    () => NAV_ITEMS.find((n) => n.id === activeModule) || NAV_ITEMS[0],
+    [activeModule]
+  );
+  const activeSchedulesCount = useMemo(
+    () => schedules.filter((s) => s.enabled).length,
+    [schedules]
+  );
 
   const handleQuickImport = () => {
     if (supportsFileSystemAccess()) {
@@ -123,10 +202,13 @@ const StudioShell: React.FC = () => {
   const applyDatabaseImport = async (payload: StudioBackupPayload) => {
     try {
       const res = await importFullBackup(payload);
+      if (isElectronRuntime() && res.settings.schedulerOutputWindowsPath) {
+        await setElectronOutputFolder(res.settings.schedulerOutputWindowsPath, { scope: 'global' });
+      }
       await refreshAll();
       showToast(
         'success',
-        `Base de datos cargada: ${res.tracks} canciones, ${res.playlists} playlists, ${res.schedules} programaciones.`
+        `Base de datos y configuración cargadas: ${res.tracks} canciones, ${res.folders} carpetas, ${res.playlists} playlists, ${res.schedules} programaciones.`
       );
     } catch (err) {
       showToast(
@@ -138,11 +220,8 @@ const StudioShell: React.FC = () => {
 
   const handleSelectDatabaseFile = async (file: File) => {
     try {
-      const raw = await file.text();
-      const parsed = JSON.parse(raw) as StudioBackupPayload;
-      if (!parsed || parsed.app !== 'SMART PLAYLIST AI STUDIO' || !parsed.data) {
-        throw new Error('Archivo incompatible: selecciona un respaldo .json de SMART PLAYLIST AI STUDIO.');
-      }
+      const raw = await readTextFileSafely(file);
+      const parsed = parseBackupJsonText(raw);
       const hasExistingData = tracks.length > 0 || playlists.length > 0 || schedules.length > 0;
       if (hasExistingData) {
         setPendingDbImport(parsed);
@@ -192,13 +271,17 @@ const StudioShell: React.FC = () => {
       <input
         ref={topDbRestoreRef}
         type="file"
-        accept=".json,application/json"
+        accept=".json,.txt,application/json,text/plain"
         className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) {
-            void handleSelectDatabaseFile(f);
-            e.target.value = '';
+        onChange={async (e) => {
+          const inputEl = e.currentTarget;
+          const f = inputEl.files?.[0];
+          try {
+            if (f) {
+              await handleSelectDatabaseFile(f);
+            }
+          } finally {
+            inputEl.value = '';
           }
         }}
       />
@@ -392,17 +475,19 @@ const StudioShell: React.FC = () => {
               Cargando catálogo IndexedDB...
             </div>
           ) : (
-            <>
-              {activeModule === 'dashboard' && <DashboardModule />}
-              {activeModule === 'library' && <LibraryModule />}
-              {activeModule === 'analyzer' && <AnalyzerModule />}
-              {activeModule === 'generator' && <GeneratorModule />}
-              {activeModule === 'scheduler' && <SchedulerModule />}
-              {activeModule === 'radioboss' && <RadioBossModule />}
-              {(activeModule === 'history' ||
-                activeModule === 'stats' ||
-                activeModule === 'settings') && <HistorySettingsModule />}
-            </>
+            <ModuleErrorBoundary moduleKey={activeModule}>
+              <Suspense fallback={<ModuleLoadingFallback />}>
+                {activeModule === 'dashboard' && <DashboardModule />}
+                {activeModule === 'library' && <LibraryModule />}
+                {activeModule === 'analyzer' && <AnalyzerModule />}
+                {activeModule === 'generator' && <GeneratorModule />}
+                {activeModule === 'scheduler' && <SchedulerModule />}
+                {activeModule === 'radioboss' && <RadioBossModule />}
+                {(activeModule === 'history' ||
+                  activeModule === 'stats' ||
+                  activeModule === 'settings') && <HistorySettingsModule />}
+              </Suspense>
+            </ModuleErrorBoundary>
           )}
         </main>
       </div>

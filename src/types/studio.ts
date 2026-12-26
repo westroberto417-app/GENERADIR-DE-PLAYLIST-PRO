@@ -219,6 +219,7 @@ export interface ScheduledTask {
   progressiveCurve?: ProgressiveCurveConfig;
   noRepeatTracks?: boolean;
   noRepeatArtists?: boolean;
+  noRepeatAlbums?: boolean;
   respectAntiRepeat?: boolean;
   antiRepeatHours?: number;
   artistSeparation?: number;
@@ -348,6 +349,7 @@ export interface PlaylistGeneratorConfig {
   intelligence?: IntelligenceConfig;
   noRepeatTracks?: boolean;
   noRepeatArtists?: boolean;
+  noRepeatAlbums?: boolean;
   respectAntiRepeat: boolean;
   antiRepeatHours: number;
   fallbackToOldestOnExhaust?: boolean;

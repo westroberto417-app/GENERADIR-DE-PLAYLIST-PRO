@@ -11,7 +11,6 @@ export interface OfflineReadinessState {
 }
 
 const CORE_OFFLINE_URLS = [
-  '/',
   '/manifest.webmanifest',
   '/icon.svg',
   '/apple-touch-icon.png',
@@ -156,8 +155,7 @@ export async function warmOfflineCache(): Promise<OfflineReadinessState> {
         }
       });
 
-    // Warm via normal same-origin fetch so Workbox runtimeCaching stores each resource
-    // without forcing network bypass; also mirror into fallback runtime cache if needed.
+    // Warm only resources not already present in Workbox precache or runtime caches
     const list = Array.from(urlsToWarm);
     const chunkSize = 6;
     for (let i = 0; i < list.length; i += chunkSize) {
@@ -165,13 +163,14 @@ export async function warmOfflineCache(): Promise<OfflineReadinessState> {
       await Promise.all(
         slice.map(async (url) => {
           try {
+            if ('caches' in window) {
+              const alreadyCached = await window.caches.match(url, { ignoreSearch: false });
+              if (alreadyCached) return;
+            }
             const res = await fetch(url, { credentials: 'same-origin' });
             if (res.ok && 'caches' in window) {
               const runtimeCache = await window.caches.open('smartplay-app-runtime-v2');
-              const existing = await runtimeCache.match(url);
-              if (!existing) {
-                await runtimeCache.put(url, res.clone());
-              }
+              await runtimeCache.put(url, res.clone());
             }
           } catch {
             // Ignore single transient fetch failure

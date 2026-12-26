@@ -522,6 +522,7 @@ export async function executeScheduledTask(
     intelligence: task.intelligence ? { ...task.intelligence } : undefined,
     noRepeatTracks: task.noRepeatTracks !== false,
     noRepeatArtists: task.noRepeatArtists !== false,
+    noRepeatAlbums: task.noRepeatAlbums !== false,
     respectAntiRepeat: task.respectAntiRepeat ?? true,
     antiRepeatHours:
       typeof task.antiRepeatHours === 'number' ? task.antiRepeatHours : settings.antiRepeatHours,
@@ -530,7 +531,7 @@ export async function executeScheduledTask(
       typeof task.artistSeparation === 'number'
         ? task.artistSeparation
         : settings.artistSeparation,
-    albumSeparation: typeof task.albumSeparation === 'number' ? task.albumSeparation : 1,
+    albumSeparation: typeof task.albumSeparation === 'number' ? task.albumSeparation : 4,
     maxTrackDurationSec: task.maxTrackDurationSec ?? null,
     spots: task.spots || {
       enabled: false,

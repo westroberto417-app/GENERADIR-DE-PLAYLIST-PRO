@@ -226,10 +226,12 @@ function buildTestConfig(patch: Partial<PlaylistGeneratorConfig>): PlaylistGener
     intensities: [],
     moods: [],
     noRepeatTracks: true,
-    noRepeatArtists: false,
+    noRepeatArtists: true,
+    noRepeatAlbums: true,
     respectAntiRepeat: false,
     antiRepeatHours: DEFAULT_SETTINGS.antiRepeatHours,
     artistSeparation: DEFAULT_SETTINGS.artistSeparation,
+    albumSeparation: 4,
     spots: {
       enabled: false,
       spotFolderId: '',
